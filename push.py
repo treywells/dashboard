@@ -66,4 +66,5 @@ def send_due(con, now=None):
             continue  # shortcut: retries everyone next run; track per user if duplicates ever show up
         nxt = logic.reminder_after(date.fromisoformat(e["date"]), e["time"], e["repeat"], e["remind"], now)
         with con:
-            con.execute("UPDATE events SET next_remind=? WHERE id=?", (nxt, e["id"]))
+            # the match on next_remind keeps an edit made while sending
+            con.execute("UPDATE events SET next_remind=? WHERE id=? AND next_remind=?", (nxt, e["id"], e["next_remind"]))

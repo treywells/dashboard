@@ -26,13 +26,10 @@ def clients():
     out = []
     for name in ("ann", "bo"):
         c = web.app.test_client()
-        c.get("/login")
-        with c.session_transaction() as s:
-            token = s["csrf"]
-        c.post("/login", data={"csrf": token, "username": name, "password": "password1"})
-        c.get("/")
-        with c.session_transaction() as s:
-            c.csrf = s["csrf"]
-        c.send = lambda to, c=c, **data: c.post(to, data={"csrf": c.csrf, **data})
+        csrf = c.get("/api/state").json["csrf"]
+        r = c.post("/api/login", json={"username": name, "password": "password1"}, headers={"X-CSRF": csrf})
+        c.csrf = r.json["csrf"]
+        c.send = lambda to, c=c, **data: c.post("/api" + to, json=data, headers={"X-CSRF": c.csrf})
+        c.state = lambda c=c: c.get("/api/state").json
         out.append(c)
     return out

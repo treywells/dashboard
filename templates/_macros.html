@@ -1,3 +1,0 @@
-{% macro post(action, label, csrf, confirm='', cls='', pressed=none) -%}
-<form method="post" action="{{ action }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="{{ cls }}" {% if confirm %}data-confirm="{{ confirm }}"{% endif %} {% if pressed is not none %}aria-pressed="{{ 'true' if pressed else 'false' }}"{% endif %}>{{ label }}</button></form>
-{%- endmacro %}

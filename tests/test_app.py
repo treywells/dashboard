@@ -1,18 +1,21 @@
-from datetime import timedelta
+import json
 
+import app as web
 import db
 import logic
 
-PAGES = ["/", "/lists/date", "/lists/movie", "/lists/grocery", "/lists/todo", "/dinner",
-         "/calendar", "/games", "/gifts", "/house", "/settings"]
-
 
 def everything(client):
+    """Every GET the server has, so a new route can't leak without failing here."""
     out = ""
-    for page in PAGES:
-        r = client.get(page)
-        assert r.status_code == 200, page
-        out += r.text
+    for rule in web.app.url_map.iter_rules():
+        if "GET" in rule.methods and rule.rule.startswith("/api/"):
+            t = logic.today()
+            url = rule.rule.replace("<int:year>", str(t.year)).replace("<int:month>", str(t.month))
+            assert "<" not in url, f"teach this test about {rule.rule}"
+            r = client.get(url)
+            assert r.status_code == 200, url
+            out += json.dumps(r.json, ensure_ascii=False)
     return out
 
 
@@ -29,68 +32,102 @@ def test_private_things_never_reach_partner(clients):
     day = logic.today().isoformat()
     ann.send("/gifts", kind="gift", title="SECRETGIFT")
     ann.send("/gifts/1/remind", date=day)
-    ann.send("/events", title="SECRETEVENT", date=day, repeat="none", private="on", countdown="on", remind="0")
-    assert "SECRETGIFT" in everything(ann)
+    ann.send("/events", title="SECRETEVENT", date=day, repeat="none", private=True, countdown=True, remind=0)
+    assert "SECRETGIFT" in everything(ann) and "SECRETEVENT" in everything(ann)
     seen = everything(bo)
     assert "SECRET" not in seen
+    assert bo.get(f"/api/month/{logic.today().year}/{logic.today().month}").json["days"] == {}
     for url in ("/gifts/1/bought", "/gifts/1/edit", "/gifts/1/delete", "/events/1/edit",
                 "/events/1/done", "/events/2/delete"):
-        assert bo.send(url, title="x", date=day, repeat="none").status_code == 404, url
+        assert bo.send(url, title="x", date=day, repeat="none", on=True).status_code == 404, url
+
+
+def test_no_credentials_in_responses(clients):
+    ann, bo = clients
+    ann_token, ann_hash = row("SELECT token, password FROM users WHERE username='ann'")
+    assert ann_token not in everything(bo) and ann_hash not in everything(ann)
 
 
 def test_wishlist_owner_never_sees_bought(clients):
     ann, bo = clients
     ann.send("/gifts", kind="wish", title="socks")
-    before = ann.get("/gifts").text
-    assert bo.send("/gifts/1/bought").status_code == 302
-    assert ann.get("/gifts").text == before
-    assert ann.send("/gifts/1/bought").status_code == 404
-    assert "Bought" in bo.get("/gifts").text
+    before = ann.state()
+    assert "bought" not in before["wishes"][0]
+    assert bo.send("/gifts/1/bought", on=True).json["theirWishes"][0]["bought"] == 1
+    assert ann.state() == before
+    assert ann.send("/gifts/1/bought", on=True).status_code == 404
 
 
 def test_answers_and_votes_hidden_until_both(clients):
     ann, bo = clients
     ann.send("/question", text="ANNSANSWER")
-    assert "ANNSANSWER" not in bo.get("/").text
-    bo.send("/question", text="bo says")
-    assert "ANNSANSWER" in bo.get("/").text
+    assert "ANNSANSWER" not in everything(bo) and bo.state()["question"]["waiting"]
+    assert bo.send("/question", text="bo says").json["question"]["theirs"] == "ANNSANSWER"
     ann.send("/items", kind="meal", title="tacos", notes="tortillas\nbeans")
     ann.send("/dinner/1/yes")
-    assert "ann: yes" not in bo.get("/dinner").text
-    bo.send("/dinner/1/yes")
-    assert "Match!" in bo.get("/dinner").text
+    assert bo.state()["meals"][0]["theirs"] is None
+    assert bo.send("/dinner/1/yes").json["meals"][0]["match"]
     bo.send("/dinner/1/shop")
-    bo.send("/dinner/1/shop")
+    assert "already" in bo.send("/dinner/1/shop").json["message"]
     assert row("SELECT count(*) FROM items WHERE kind='grocery'")[0] == 2
 
 
-def test_lists_match_and_every_page_with_data(clients):
+def test_lists_match_pick_and_rate(clients):
     ann, bo = clients
+    assert ann.send("/pick/movie").status_code == 400
     ann.send("/items", kind="movie", title="Heat")
-    ann.send("/items/1/want")
-    assert "You both want this" not in ann.get("/lists/movie").text
-    bo.send("/items/1/want")
-    bo.send("/items/1/rate", rating="4")
-    assert "You both want this" in ann.get("/lists/movie?pick=1").text
-    ann.send("/house", category="Sizes", label="Shoes", value="9")
-    ann.send("/events", title="Trip", date=logic.today().isoformat(), repeat="monthly", countdown="on", remind="1")
+    assert not ann.send("/items/1/want", on=True).json["items"][0]["match"]
+    bo.send("/items/1/want", on=True)
+    item = bo.send("/items/1/rate", rating=4).json["items"][0]
+    assert item["match"] and item["marks"]["2"]["rating"] == 4
+    assert ann.send("/pick/movie").json["id"] == 1
     ann.send("/ping", text="Heading home 🚗")
-    assert "Heading home" in bo.get("/").text
-    everything(bo)
+    assert bo.state()["pings"][0]["text"].startswith("Heading home")
+
+
+def test_both_ticking_the_same_thing_keeps_it_ticked(clients):
+    ann, bo = clients
+    ann.send("/items", kind="grocery", title="milk")
+    ann.send("/items/1/done", on=True)
+    assert bo.send("/items/1/done", on=True).json["items"][0]["done"] == 1
+    assert bo.send("/items/1/done", on=False).json["items"][0]["done"] == 0
+    assert bo.send("/items/1/done").status_code == 400
+
+
+def test_reading_never_reissues_the_sign_in_cookie(clients):
+    assert "Set-Cookie" not in clients[0].get("/api/state").headers
+
+
+def test_events_and_house(clients):
+    ann, bo = clients
+    today = logic.today()
+    e = ann.send("/events", title="Trip", date=today.isoformat(), repeat="monthly", countdown=True, remind=1).json["events"][0]
+    assert e["days"] == 0 and e["due"]
+    assert bo.get(f"/api/month/{today.year}/{today.month}").json["days"] == {str(today.day): [1]}
+    assert bo.send("/events/1/edit", title="Trip!", date=today.isoformat(), repeat="none", private=True).json["events"][0]["private"] is False
+    ann.send("/house", category="Sizes", label="Shoes", value="9")
+    assert bo.state()["house"][0]["value"] == "9"
 
 
 def test_games_and_share_api(clients):
     ann, bo = clients
-    ann.send("/games/3/result", raw="Wordle 1,650 3/6*")
-    bo.send("/games/3/result", raw="Wordle 1,650 X/6")
-    page = ann.get("/games").text
-    assert "3/6" in page and "X/6" in page and "ann (1 wins)" in page
+    n = (logic.today() - logic.date(2021, 6, 19)).days
+    r = ann.send("/results", text=f"Wordle {n:,} 3/6*\n\n⬛🟨⬛⬛⬛\n🟩🟩🟩🟩🟩")
+    assert r.json["message"] == "Wordle: 3/6 saved."
+    data = bo.send("/results", text=f"Wordle {n:,} X/6").json
+    wordle = data["games"][2]
+    assert wordle["today"]["1"]["tiles"][1] == ["🟩"] * 5 and wordle["today"]["2"]["label"] == "X/6"
+    assert wordle["record"] == {"1": 1, "2": 0} and data["week"]["this"] == {"1": 1}
+    assert "saved for" in ann.send("/results", text=f"Wordle {n - 1:,} 5/6").json["message"]
+    assert ann.send("/results", text=f"Wordle {n - 9:,} 5/6").status_code == 422
+    assert ann.send("/results", text="hello").status_code == 422
+    assert ann.send("/results", game_id=1, score="431").json["games"][0]["today"]["1"]["label"] == "431"
 
-    token = row("SELECT token FROM users WHERE username='bo'")[0]
-    auth = {"Authorization": f"Bearer {token}"}
-    text = "www.maptap.gg June 3\n99🎯 95🏅 100🎯 95🏅 90👑\nFinal score: 949"
-    r = bo.application.test_client().post("/api/share", json={"text": text}, headers=auth)
-    assert r.json["message"] == "MapTap: saved 949."
+    auth = {"Authorization": f"Bearer {row('SELECT token FROM users WHERE id=2')[0]}"}
+    text = f"www.maptap.gg {logic.today():%B} {logic.today().day}\n99🎯 95🏅 100🎯 95🏅 90👑\nFinal score: 949"
+    r = web.app.test_client().post("/api/share", json={"text": text}, headers=auth)
+    assert r.json["message"] == "MapTap: 949 saved."
+    assert ann.state()["games"][1]["today"]["2"]["tiles"] == [["99", "95", "100", "95", "90"]]
     assert bo.post("/api/share", json={"text": text}).status_code == 401
     assert bo.post("/api/share", json={"text": "hello"}, headers=auth).status_code == 422
     assert bo.post("/api/share", json=[1], headers=auth).status_code == 400
@@ -98,22 +135,30 @@ def test_games_and_share_api(clients):
 
 def test_bad_input_and_csrf(clients):
     ann, _ = clients
-    assert ann.post("/items", data={"kind": "todo", "title": "x"}).status_code == 400
+    assert ann.post("/api/items", json={"kind": "todo", "title": "x"}).status_code == 400
     assert ann.send("/gifts", kind="gift", title="x", url="javascript:alert(1)").status_code == 400
-    assert ann.send("/gifts", kind="gift", title="x", price="lots").status_code == 400
+    assert "must be a number" in ann.send("/gifts", kind="gift", title="x", price="lots").json["error"]
+    assert ann.send("/gifts", kind="gift", title="x", price="$1,200").json["gifts"][0]["price"] == 1200
     assert ann.send("/events", title="x", date="nope", repeat="none").status_code == 400
-    assert ann.get("/calendar?month=2026-13").status_code == 400
-    assert ann.post("/push/subscribe", json={"endpoint": "http://127.0.0.1", "keys": {}},
-                    headers={"X-CSRF": ann.csrf}).status_code == 400
-    r = ann.send("/gifts", kind="gift", title="x", price="$20")
-    assert "Back home" in r.text and "must be a number" in r.text
-    assert ann.application.test_client().get("/nope").status_code in (302, 404)
-    assert ann.application.test_client().get("/gifts").status_code == 302
+    assert ann.get("/api/month/2026/13").status_code == 400
+    assert ann.send("/push/subscribe", endpoint="http://127.0.0.1", keys={}).status_code == 400
+    assert ann.send("/results", game_id=99, score=1).status_code == 404
+    stranger = web.app.test_client()
+    for rule in web.app.url_map.iter_rules():
+        if "GET" in rule.methods and rule.rule.startswith("/api/"):
+            assert stranger.get(rule.rule.replace("<int:year>/<int:month>", "2026/1")).status_code == 401
 
 
-def test_layout_saved_per_user(clients):
+def test_failed_request_saves_nothing(clients, monkeypatch):
+    ann, _ = clients
+    monkeypatch.setattr(web, "state", lambda *a: 1 / 0)
+    assert ann.send("/items", kind="todo", title="half").status_code == 500
+    assert row("SELECT count(*) FROM items")[0] == 0
+
+
+def test_layout_and_theme_saved_per_user(clients):
     ann, bo = clients
-    r = ann.post("/layout", json={"order": ["games", "bogus"], "hidden": ["pings"]}, headers={"X-CSRF": ann.csrf})
-    assert r.status_code == 204
-    assert ann.get("/").text.index('data-id="games"') < ann.get("/").text.index('data-id="today"')
-    assert bo.get("/").text.index('data-id="today"') < bo.get("/").text.index('data-id="games"')
+    assert ann.send("/layout", order=["games"], hidden=["pings"]).json["layout"]["order"] == ["games"]
+    assert ann.send("/theme", theme="light").json["theme"] == "light"
+    assert ann.send("/theme", theme="pink").status_code == 400
+    assert bo.state()["layout"]["order"] == [] and bo.state()["theme"] == "dark"

@@ -1,21 +1,25 @@
-"""Couples dashboard: all web routes. Privacy rules are enforced in the SQL here."""
-import calendar
+"""Couples dashboard: JSON API plus the built React app from ./dist.
+
+Every change posts to /api/... and gets the whole refreshed state back. Privacy is enforced in the SQL
+here: anything a person mustn't see never leaves the server.
+"""
 import json
 import os
 import random
 import secrets
 from datetime import date, time, timedelta
-from functools import wraps
+from pathlib import Path
 
-from flask import Flask, abort, flash, g, jsonify, redirect, render_template, request, send_from_directory, session, url_for
+from flask import Flask, abort, g, jsonify, request, send_from_directory, session
 from werkzeug.exceptions import HTTPException
-from werkzeug.security import check_password_hash
+from werkzeug.security import check_password_hash, safe_join
 
 import db
 import logic
 import push
 
 db.init()
+DIST = Path(__file__).parent / "dist"
 
 
 def secret():
@@ -26,14 +30,14 @@ def secret():
     return path.read_text()
 
 
-app = Flask(__name__)
+app = Flask(__name__, static_folder=None)
 app.config.update(SECRET_KEY=secret(), PERMANENT_SESSION_LIFETIME=timedelta(days=365), SESSION_COOKIE_SAMESITE="Lax",
+                  # or a poll still in flight at sign-out hands the old cookie back
+                  SESSION_REFRESH_EACH_REQUEST=False,
                   SESSION_COOKIE_SECURE=os.environ.get("SECURE_COOKIES") == "1", MAX_CONTENT_LENGTH=64 * 1024)
 
-LISTS = {"date": "Date ideas", "movie": "Movies", "grocery": "Groceries", "todo": "To-do"}
-THEMES = ("rose", "ocean", "forest", "night")
-CARDS = {"today": "Today", "reminders": "Due reminders", "games": "Games", "countdowns": "Countdowns",
-         "pings": "Pings", "question": "Question of the day", "dinner": "Dinner", "lists": "Lists"}
+LISTS = ("date", "movie", "grocery", "todo")
+THEMES = ("light", "dark")
 PINGS = ("Heading home 🚗", "Thinking of you ❤️", "Need anything from the store? 🛒", "Call me when you can 📞")
 QUESTIONS = (
     "What made you smile today?", "What is one thing you'd like to do together this month?",
@@ -48,6 +52,8 @@ QUESTIONS = (
 )
 
 
+# --- small helpers
+
 def query(sql, *args):
     return g.db.execute(sql, args).fetchall()
 
@@ -57,33 +63,51 @@ def one(sql, *args):
 
 
 def run(sql, *args):
-    with g.db:
-        return g.db.execute(sql, args)
+    """Saved when the request succeeds, undone if it fails (see finish and close)."""
+    return g.db.execute(sql, args)
 
 
 def need(sql, *args):
     """Row the current user may touch, else 404 (never reveal that a private row exists)."""
-    return one(sql, *args) or abort(404)
+    return one(sql, *args) or abort(404, "That's no longer there.")
+
+
+def body():
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else abort(400, "Bad request.")
 
 
 def field(name, required=True, limit=500):
-    value = request.form.get(name, "").strip()
-    if len(value) > limit or (required and not value):
-        abort(400, f"Check the '{name}' field.")
+    value = body().get(name)
+    value = "" if value is None else str(value).strip()
+    if len(value) > limit:
+        abort(400, f"The {name} is too long.")
+    if required and not value:
+        abort(400, f"Fill in the {name}.")
     return value
 
 
 def number(name, lo, hi):
-    raw = field(name, required=False)
+    raw = field(name, required=False).lstrip("$").replace(",", "")
     if not raw:
         return None
     try:
         value = float(raw)
     except ValueError:
-        abort(400, f"'{name}' must be a number.")
+        abort(400, f"The {name} must be a number.")
     if not lo <= value <= hi:
-        abort(400, f"'{name}' is out of range.")
+        abort(400, f"The {name} is out of range.")
     return value
+
+
+def flag(name):
+    return int(body().get(name) is True)
+
+
+def wanted():
+    """The state a button asks for. Never a flip: the other phone may have changed it already."""
+    on = body().get("on")
+    return int(on) if isinstance(on, bool) else abort(400, "Bad request.")
 
 
 def url_field(name="url", required=False):
@@ -93,382 +117,393 @@ def url_field(name="url", required=False):
     return value
 
 
-def back(endpoint, **kw):
-    return redirect(url_for(endpoint, **kw))
+def date_value(name):
+    try:
+        d = date.fromisoformat(field(name))
+    except ValueError:
+        abort(400, "Pick a valid date.")
+    if not 1900 <= d.year <= 2200:
+        abort(400, "Pick a valid date.")
+    return d
 
+
+def rows(found):
+    return [dict(r) for r in found]
+
+
+# --- requests
 
 @app.before_request
 def guard():
+    if not request.path.startswith("/api/"):
+        return
     g.db = db.connect()
     g.user = one("SELECT * FROM users WHERE id=?", session.get("uid"))
-    if request.endpoint in ("static", "service_worker", "api_share"):
+    if request.endpoint == "api_share":
         return
     session.setdefault("csrf", secrets.token_hex(16))
     if request.method == "POST":
-        sent = request.form.get("csrf") or request.headers.get("X-CSRF") or ""
+        sent = request.headers.get("X-CSRF", "")
         if not secrets.compare_digest(sent.encode(), session["csrf"].encode()):
             abort(400, "This page expired. Reload and try again.")
     if not g.user and request.endpoint != "login":
-        return back("login")
+        return jsonify(error="Sign in first.", csrf=session["csrf"]), 401
     if g.user:
-        g.partner = one("SELECT * FROM users WHERE id!=?", g.user["id"])
-        g.names = {r["id"]: r["username"] for r in query("SELECT id,username FROM users")}
+        load_people()
+
+
+def load_people():
+    g.me = g.user["id"]
+    g.partner = one("SELECT id,username FROM users WHERE id!=?", g.me)
+
+
+@app.after_request
+def finish(response):
+    if "db" in g and response.status_code < 400:
+        g.db.commit()
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
+    if request.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.teardown_appcontext
 def close(_):
     if "db" in g:
-        g.db.close()
-
-
-@app.context_processor
-def helpers():
-    return {"csrf": session.get("csrf", ""), "fmt_score": logic.fmt_score, "LISTS": LISTS}
-
-
-@app.route("/login", methods=["GET", "POST"])
-def login():
-    if request.method == "POST":
-        user = one("SELECT * FROM users WHERE username=?", field("username"))
-        if user and check_password_hash(user["password"], field("password")):
-            session.clear()
-            session.permanent = True
-            session["uid"] = user["id"]
-            return back("home")
-        flash("Wrong name or password.")
-    return render_template("login.html")
-
-
-@app.post("/logout")
-def logout():
-    session.clear()
-    return back("login")
-
-
-@app.get("/sw.js")
-def service_worker():
-    return send_from_directory(app.static_folder, "sw.js")
+        g.db.close()  # anything not committed is rolled back
 
 
 @app.errorhandler(HTTPException)
-def error_page(e):
-    """The installed iPhone app has no address bar, so every error needs a way home."""
-    if request.path.startswith("/static/") or "db" not in g:
-        return e
-    return render_template("error.html", message=e.description), e.code
+def http_error(e):
+    return (jsonify(error=e.description), e.code) if request.path.startswith("/api/") else e
 
 
-# --- data shared by the home page and section pages
-
-def visible_events():
-    return query("SELECT * FROM events WHERE private=0 OR owner=?", g.user["id"])
-
-
-def upcoming(events):
-    """(event, next date) for events still ahead, soonest first."""
-    t = logic.today()
-    pairs = [(e, logic.next_occurrence(date.fromisoformat(e["date"]), e["repeat"], t)) for e in events]
-    return sorted([p for p in pairs if p[1] and not p[0]["done"]], key=lambda p: (p[1], p[0]["time"]))
-
-
-def due_reminders(events):
-    t, out = logic.today(), []
-    for e in events:
-        if e["remind"] is None or e["done"]:
-            continue
-        base = date.fromisoformat(e["date"])
-        occ = base if e["repeat"] == "none" else logic.next_occurrence(base, e["repeat"], t)
-        if occ - timedelta(days=e["remind"]) <= t:
-            out.append((e, occ))
-    return out
-
-
-def game_cards():
-    day = logic.today().isoformat()
-    rows = query("SELECT * FROM results")
-    cards = []
-    for game in query("SELECT * FROM games ORDER BY id"):
-        mine = [r for r in rows if r["game_id"] == game["id"]]
-        by_day = {}
-        for r in mine:
-            by_day.setdefault(r["day"], {})[r["user_id"]] = r["score"]
-        record = {uid: 0 for uid in g.names}
-        for scores in by_day.values():
-            w = logic.winner(scores, game["lower_wins"])
-            if w:
-                record[w] += 1
-        cards.append({"game": game, "today": {r["user_id"]: r for r in mine if r["day"] == day}, "record": record,
-                      "streak": {uid: logic.streak({r["day"] for r in mine if r["user_id"] == uid}, logic.today())
-                                 for uid in g.names}})
-    return cards, rows
-
-
-def weekly(rows):
-    lower = {r["id"]: r["lower_wins"] for r in query("SELECT * FROM games")}
-    monday = logic.today() - timedelta(days=logic.today().weekday())
-
-    def describe(start):
-        wins = logic.week_wins(rows, lower, start)
-        if not wins:
-            return "no winner yet"
-        best = max(wins.values())
-        names = [g.names[u] for u, n in wins.items() if n == best]
-        return f"{names[0]} ({best} wins)" if len(names) == 1 else f"tie at {best} wins"
-
-    return {"this": describe(monday), "last": describe(monday - timedelta(days=7))}
-
-
-def question():
-    day = logic.today()
-    answers = {r["user_id"]: r["text"] for r in query("SELECT * FROM answers WHERE day=?", day.isoformat())}
-    both = len(answers) == 2
-    return {"text": QUESTIONS[day.toordinal() % len(QUESTIONS)], "mine": answers.get(g.user["id"]),
-            "theirs": answers.get(g.partner["id"]) if both and g.partner else None,
-            "waiting": bool(g.partner) and g.partner["id"] in answers and not both}
-
-
-def meals():
-    day = logic.today().isoformat()
-    votes = {(r["item_id"], r["user_id"]): r["yes"] for r in query("SELECT * FROM votes WHERE day=?", day)}
-    out = []
-    for m in query("SELECT * FROM items WHERE kind='meal' ORDER BY title"):
-        mine = votes.get((m["id"], g.user["id"]))
-        theirs = votes.get((m["id"], g.partner["id"])) if g.partner else None
-        out.append({"item": m, "mine": mine, "theirs": theirs if mine is not None else None,
-                    "match": mine == 1 and theirs == 1})
-    return out
-
-
-def recent_pings():
-    since = (logic.now() - timedelta(days=1)).isoformat()
-    return query("SELECT * FROM pings WHERE at>=? ORDER BY id DESC LIMIT 5", since)
-
-
-# --- home and layout
-
-def layout():
-    try:
-        saved = json.loads(g.user["layout"])
-    except ValueError:
-        saved = {}
-    order = [c for c in saved.get("order", []) if c in CARDS]
-    return order + [c for c in CARDS if c not in order], [c for c in saved.get("hidden", []) if c in CARDS]
+@app.errorhandler(Exception)
+def crash(e):
+    app.logger.exception("request failed")
+    return jsonify(error="Something went wrong. Nothing was changed."), 500
 
 
 @app.get("/")
-def home():
-    events = visible_events()
-    cards, rows = game_cards()
-    order, hidden = layout()
-    t = logic.today()
-    ahead = upcoming(events)
-    return render_template(
-        "home.html", order=order, hidden=hidden, titles=CARDS, now=t,
-        todays=[p for p in ahead if p[1] == t], due=due_reminders(events),
-        countdowns=[(e, (d - t).days) for e, d in ahead if e["countdown"]],
-        games=cards, week=weekly(rows), pings=recent_pings(), quick=PINGS, q=question(),
-        matches=[m["item"]["title"] for m in meals() if m["match"]],
-        counts={r["kind"]: r["n"] for r in query("SELECT kind,count(*) n FROM items WHERE done=0 GROUP BY kind")})
-
-
-@app.post("/layout")
-def save_layout():
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict) or not all(isinstance(data.get(k), list) for k in ("order", "hidden")):
-        abort(400)
-    clean = {k: [c for c in data[k] if isinstance(c, str) and c in CARDS] for k in ("order", "hidden")}
-    run("UPDATE users SET layout=? WHERE id=?", json.dumps(clean), g.user["id"])
-    return "", 204
-
-
-# --- shared lists
-
-@app.get("/lists/<kind>")
-def lists(kind):
-    if kind not in LISTS:
+@app.get("/<path:path>")
+def site(path=""):
+    """The React app. Unknown paths get index.html so /calendar works on reload."""
+    if path.startswith("api/"):
         abort(404)
-    marks = {(r["item_id"], r["user_id"]): r for r in query("SELECT * FROM marks")}
-    items = []
-    for i in query("SELECT * FROM items WHERE kind=? ORDER BY done, id DESC", kind):
-        m = {uid: marks.get((i["id"], uid)) for uid in g.names}
-        items.append({"i": i, "marks": m, "match": len(m) == 2 and all(x and x["want"] for x in m.values())})
-    picked = None
-    if request.args.get("pick"):
-        pool = [x for x in items if not x["i"]["done"]]
-        picked = random.choice(pool)["i"] if pool else None
-    return render_template("lists.html", kind=kind, items=items, picked=picked)
+    if not (DIST / "index.html").exists():
+        return "The app isn't built yet. Run: cd frontend && npm install && npm run build", 503
+    full = path and safe_join(str(DIST), path)
+    if not (full and os.path.isfile(full)):
+        path = "index.html"
+    response = send_from_directory(DIST, path)
+    # files in assets/ have a hash in their name; everything else must be rechecked
+    response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if path.startswith("assets/") else "no-cache"
+    return response
 
 
-def list_redirect(kind):
-    return back("dinner") if kind == "meal" else back("lists", kind=kind)
+# --- state
+
+def items_state():
+    marks = {}
+    for r in query("SELECT * FROM marks"):
+        marks.setdefault(r["item_id"], {})[r["user_id"]] = {"want": bool(r["want"]), "rating": r["rating"]}
+    out = []
+    for i in rows(query("SELECT * FROM items WHERE kind!='meal' ORDER BY done, id DESC")):
+        m = marks.get(i["id"], {})
+        out.append({**i, "marks": m, "match": len(m) == 2 and all(x["want"] for x in m.values())})
+    return out
 
 
-@app.post("/items")
+def meals_state():
+    votes = {(r["item_id"], r["user_id"]): bool(r["yes"])
+             for r in query("SELECT * FROM votes WHERE day=?", logic.today().isoformat())}
+    out = []
+    for m in rows(query("SELECT * FROM items WHERE kind='meal' ORDER BY title")):
+        mine = votes.get((m["id"], g.me))
+        theirs = votes.get((m["id"], g.partner["id"])) if g.partner and mine is not None else None
+        out.append({**m, "mine": mine, "theirs": theirs, "match": bool(mine and theirs)})
+    return out
+
+
+def visible_events():
+    return query("SELECT * FROM events WHERE private=0 OR owner=?", g.me)
+
+
+def events_state():
+    t, out = logic.today(), []
+    for e in visible_events():
+        base = date.fromisoformat(e["date"])
+        nxt = logic.next_occurrence(base, e["repeat"], t)
+        due = False
+        if e["remind"] is not None and not e["done"]:
+            due = (nxt or base) - timedelta(days=e["remind"]) <= t
+        out.append({**{k: e[k] for k in ("id", "title", "date", "time", "repeat", "remind")},
+                    "mine": e["owner"] == g.me, "private": bool(e["private"]), "countdown": bool(e["countdown"]),
+                    "done": bool(e["done"]), "due": due, "next": nxt and nxt.isoformat(),
+                    "days": nxt and (nxt - t).days})
+    return sorted(out, key=lambda e: (e["done"], e["next"] is None, e["next"] or e["date"], e["time"]))
+
+
+def games_state():
+    t = logic.today()
+    people = [g.me] + ([g.partner["id"]] if g.partner else [])
+    results, games = query("SELECT * FROM results"), query("SELECT * FROM games ORDER BY id")
+    out = []
+    for game in games:
+        by_day = {}
+        for r in results:
+            if r["game_id"] == game["id"]:
+                by_day.setdefault(r["day"], {})[r["user_id"]] = r
+        wins = {d: logic.winner({u: r["score"] for u, r in day.items()}, game["lower_wins"]) for d, day in by_day.items()}
+        recent = [(t - timedelta(days=n)).isoformat() for n in range(13, -1, -1)]
+        label = lambda r: logic.fmt_score(game["name"], r["score"])
+        out.append({
+            **dict(game), "today": {u: {"label": label(r), "tiles": logic.tiles(game["name"], r["raw"])}
+                                    for u, r in by_day.get(t.isoformat(), {}).items()},
+            "record": {u: sum(w == u for w in wins.values()) for u in people},
+            "streak": {u: logic.streak({d for d, day in by_day.items() if u in day}, t) for u in people},
+            "recent": [{"day": d, "winner": wins.get(d), "scores": {u: label(r) for u, r in by_day.get(d, {}).items()}}
+                       for d in recent]})
+    monday, lower = t - timedelta(days=t.weekday()), {x["id"]: x["lower_wins"] for x in games}
+    week = {"this": logic.week_wins(results, lower, monday),
+            "last": logic.week_wins(results, lower, monday - timedelta(days=7))}
+    return out, week
+
+
+def question_state():
+    day = logic.today()
+    answers = {r["user_id"]: r["text"] for r in query("SELECT * FROM answers WHERE day=?", day.isoformat())}
+    both = len(answers) == 2
+    return {"text": QUESTIONS[day.toordinal() % len(QUESTIONS)], "mine": answers.get(g.me),
+            "theirs": answers.get(g.partner["id"]) if both else None,
+            "waiting": bool(g.partner) and g.partner["id"] in answers and not both}
+
+
+def state(message=None):
+    """Everything the signed-in person may see. Small enough for two people to send whole."""
+    games, week = games_state()
+    try:
+        layout = json.loads(g.user["layout"])
+    except ValueError:
+        layout = {}
+    out = {
+        "csrf": session["csrf"], "today": logic.today().isoformat(), "me": {"id": g.me, "name": g.user["username"]},
+        "partner": g.partner and {"id": g.partner["id"], "name": g.partner["username"]},
+        "theme": g.user["theme"], "layout": {"order": layout.get("order", []), "hidden": layout.get("hidden", [])},
+        "items": items_state(), "meals": meals_state(), "events": events_state(), "games": games, "week": week,
+        "gifts": rows(query("SELECT * FROM gifts WHERE kind='gift' AND owner=? ORDER BY bought, id DESC", g.me)),
+        # no 'bought' on your own wishes: seeing it would spoil the surprise
+        "wishes": rows(query("SELECT id,title,price,url,notes FROM gifts WHERE kind='wish' AND owner=? ORDER BY id DESC", g.me)),
+        "theirWishes": rows(query("SELECT * FROM gifts WHERE kind='wish' AND owner!=? ORDER BY bought, id DESC", g.me)),
+        "pings": rows(query("SELECT * FROM pings WHERE at>=? ORDER BY id DESC LIMIT 5",
+                            (logic.now() - timedelta(days=1)).isoformat())),
+        "quick": PINGS, "question": question_state(),
+        "house": rows(query("SELECT * FROM info ORDER BY category COLLATE NOCASE, label COLLATE NOCASE")),
+        "push": {"key": push.public_key(), "devices": one("SELECT count(*) n FROM subs WHERE user_id=?", g.me)["n"]},
+    }
+    if message:
+        out["message"] = message
+    return jsonify(out)
+
+
+@app.get("/api/state")
+def get_state():
+    return state()
+
+
+@app.get("/api/month/<int:year>/<int:month>")
+def month(year, month):
+    if not (1900 <= year <= 2200 and 1 <= month <= 12):
+        abort(400, "Bad month.")
+    first, days = date(year, month, 1), {}
+    for e in visible_events():
+        base = date.fromisoformat(e["date"])
+        occ = logic.next_occurrence(base, e["repeat"], first)
+        while occ and (occ.year, occ.month) == (year, month):
+            days.setdefault(occ.day, []).append(e["id"])
+            occ = None if e["repeat"] == "none" else logic.next_occurrence(base, e["repeat"], occ + timedelta(days=1))
+    return jsonify(days=days)
+
+
+# --- account
+
+@app.post("/api/login")
+def login():
+    user = one("SELECT * FROM users WHERE username=?", field("username"))
+    if not user or not check_password_hash(user["password"], field("password")):
+        abort(403, "Wrong name or password.")
+    session.clear()
+    session.permanent = True
+    session.update(uid=user["id"], csrf=secrets.token_hex(16))
+    g.user = user
+    load_people()
+    return state()
+
+
+@app.post("/api/logout")
+def logout():
+    session.clear()
+    return jsonify(ok=True)
+
+
+@app.post("/api/layout")
+def save_layout():
+    data = body()
+    for key in ("order", "hidden"):
+        if not isinstance(data.get(key), list) or len(data[key]) > 50 or not all(
+                isinstance(c, str) and len(c) < 30 for c in data[key]):
+            abort(400, "Bad layout.")
+    layout = json.dumps({k: data[k] for k in ("order", "hidden")})
+    run("UPDATE users SET layout=? WHERE id=?", layout, g.me)
+    g.user = one("SELECT * FROM users WHERE id=?", g.me)
+    return state()
+
+
+@app.post("/api/theme")
+def set_theme():
+    if field("theme") not in THEMES:
+        abort(400, "No such theme.")
+    run("UPDATE users SET theme=? WHERE id=?", field("theme"), g.me)
+    g.user = one("SELECT * FROM users WHERE id=?", g.me)
+    return state()
+
+
+@app.get("/api/token")
+def token():
+    base = (os.environ.get("APP_URL") or request.url_root).rstrip("/")
+    return jsonify(token=g.user["token"], url=base + "/api/share")
+
+
+@app.post("/api/token")
+def new_token():
+    run("UPDATE users SET token=? WHERE id=?", secrets.token_urlsafe(24), g.me)
+    return state("New token made. Update your Shortcut.")
+
+
+# --- shared lists and dinner
+
+@app.post("/api/items")
 def add_item():
-    kind = field("kind")
-    if kind not in LISTS and kind != "meal":
-        abort(400)
-    run("INSERT INTO items(kind,title,notes) VALUES(?,?,?)", kind, field("title"), field("notes", False, 2000))
-    return list_redirect(kind)
+    if field("kind") not in LISTS + ("meal",):
+        abort(400, "No such list.")
+    run("INSERT INTO items(kind,title,notes) VALUES(?,?,?)", field("kind"), field("title"), field("notes", False, 2000))
+    return state()
 
 
-@app.post("/items/<int:id>/<action>")
+@app.post("/api/items/<int:id>/<action>")
 def item_action(id, action):
-    item = need("SELECT * FROM items WHERE id=?", id)
+    need("SELECT 1 FROM items WHERE id=?", id)
     if action == "edit":
         run("UPDATE items SET title=?, notes=? WHERE id=?", field("title"), field("notes", False, 2000), id)
     elif action == "done":
-        run("UPDATE items SET done=1-done WHERE id=?", id)
+        run("UPDATE items SET done=? WHERE id=?", wanted(), id)
     elif action == "delete":
         run("DELETE FROM items WHERE id=?", id)
     elif action in ("want", "rate"):
-        run("INSERT OR IGNORE INTO marks(item_id,user_id) VALUES(?,?)", id, g.user["id"])
+        run("INSERT OR IGNORE INTO marks(item_id,user_id) VALUES(?,?)", id, g.me)
         if action == "want":
-            run("UPDATE marks SET want=1-want WHERE item_id=? AND user_id=?", id, g.user["id"])
+            run("UPDATE marks SET want=? WHERE item_id=? AND user_id=?", wanted(), id, g.me)
         else:
             rating = number("rating", 1, 5)
-            run("UPDATE marks SET rating=? WHERE item_id=? AND user_id=?", rating and int(rating), id, g.user["id"])
+            run("UPDATE marks SET rating=? WHERE item_id=? AND user_id=?", rating and int(rating), id, g.me)
     else:
         abort(404)
-    return list_redirect(item["kind"])
+    return state()
 
 
-# --- dinner
+@app.post("/api/pick/<kind>")
+def pick(kind):
+    pool = query("SELECT id FROM items WHERE kind=? AND kind IN ('date','movie') AND done=0", kind)
+    if not pool:
+        abort(400, "Add a few ideas first.")
+    return jsonify(id=random.choice(pool)["id"])
 
-@app.get("/dinner")
-def dinner():
-    return render_template("dinner.html", meals=meals())
 
-
-@app.post("/dinner/<int:id>/<action>")
+@app.post("/api/dinner/<int:id>/<action>")
 def dinner_action(id, action):
     meal = need("SELECT * FROM items WHERE id=? AND kind='meal'", id)
     if action in ("yes", "no"):
         day = logic.today().isoformat()
         run("DELETE FROM votes WHERE day<?", day)
-        run("INSERT OR REPLACE INTO votes VALUES(?,?,?,?)", id, g.user["id"], day, int(action == "yes"))
-    elif action == "shop":
+        run("INSERT OR REPLACE INTO votes VALUES(?,?,?,?)", id, g.me, day, int(action == "yes"))
+        return state()
+    if action == "shop":
         have = {r["title"].lower() for r in query("SELECT title FROM items WHERE kind='grocery' AND done=0")}
-        for line in dict.fromkeys(x.strip() for x in meal["notes"].splitlines()):
-            if line and line.lower() not in have:
-                run("INSERT INTO items(kind,title) VALUES('grocery',?)", line)
-        flash("Added to the grocery list.")
-    else:
-        abort(404)
-    return back("dinner")
+        new = [x for x in dict.fromkeys(line.strip() for line in meal["notes"].splitlines()) if x and x.lower() not in have]
+        for line in new:
+            run("INSERT INTO items(kind,title) VALUES('grocery',?)", line)
+        return state(f"Added {len(new)} to groceries." if new else "Those are already on the list.")
+    abort(404)
 
 
 # --- gifts and wishlists
-
-@app.get("/gifts")
-def gifts():
-    me = g.user["id"]
-    return render_template(
-        "gifts.html",
-        gifts=query("SELECT * FROM gifts WHERE kind='gift' AND owner=? ORDER BY bought, id DESC", me),
-        mine=query("SELECT id,title,price,url,notes,kind,owner FROM gifts WHERE kind='wish' AND owner=? ORDER BY id DESC", me),
-        theirs=query("SELECT * FROM gifts WHERE kind='wish' AND owner!=? ORDER BY bought, id DESC", me))
-
 
 def gift_values():
     return field("title"), number("price", 0, 1e9), url_field(), field("notes", False, 2000)
 
 
-@app.post("/gifts")
+@app.post("/api/gifts")
 def add_gift():
-    kind = field("kind")
-    if kind not in ("gift", "wish"):
-        abort(400)
-    run("INSERT INTO gifts(kind,owner,title,price,url,notes) VALUES(?,?,?,?,?,?)", kind, g.user["id"], *gift_values())
-    return back("gifts")
+    if field("kind") not in ("gift", "wish"):
+        abort(400, "No such list.")
+    run("INSERT INTO gifts(kind,owner,title,price,url,notes) VALUES(?,?,?,?,?,?)", field("kind"), g.me, *gift_values())
+    return state()
 
 
-@app.post("/gifts/<int:id>/<action>")
+@app.post("/api/gifts/<int:id>/<action>")
 def gift_action(id, action):
-    me = g.user["id"]
-    gift = need("SELECT * FROM gifts WHERE id=? AND (kind='wish' OR owner=?)", id, me)
-    own = gift["owner"] == me
+    gift = need("SELECT * FROM gifts WHERE id=? AND (kind='wish' OR owner=?)", id, g.me)
+    own = gift["owner"] == g.me
     if action == "bought" and (gift["kind"] == "gift" or not own):
-        run("UPDATE gifts SET bought=1-bought WHERE id=?", id)
+        run("UPDATE gifts SET bought=? WHERE id=?", wanted(), id)
     elif action == "edit" and own:
         run("UPDATE gifts SET title=?, price=?, url=?, notes=? WHERE id=?", *gift_values(), id)
     elif action == "delete" and own:
         run("DELETE FROM gifts WHERE id=?", id)
     elif action == "remind" and gift["kind"] == "gift":
-        add_event_row(f"Gift: {gift['title']}", date_value("date"), "", "none", 1, 0, 0)
-        flash("Private reminder added to your calendar.")
+        insert_event(f"Gift: {gift['title']}", date_value("date"), "", "none", 1, 0, 0)
+        return state("Private reminder added to your calendar.")
     else:
         abort(404)
-    return back("gifts")
+    return state()
 
 
 # --- calendar
-
-def date_value(name):
-    try:
-        d = date.fromisoformat(field(name))
-    except ValueError:
-        abort(400, "Bad date.")
-    if not 1900 <= d.year <= 2200:
-        abort(400, "Bad date.")
-    return d
-
 
 def event_values():
     at = field("time", False)
     try:
         at = time.fromisoformat(at).strftime("%H:%M") if at else ""
     except ValueError:
-        abort(400, "Bad time.")
-    repeat = field("repeat")
-    if repeat not in logic.REPEATS:
-        abort(400)
+        abort(400, "Pick a valid time.")
+    if field("repeat") not in logic.REPEATS:
+        abort(400, "Bad repeat.")
     remind = number("remind", 0, 365)
-    return (field("title"), date_value("date"), at, repeat, int("private" in request.form),
-            int("countdown" in request.form), None if remind is None else int(remind))
+    return (field("title"), date_value("date"), at, field("repeat"), flag("private"), flag("countdown"),
+            None if remind is None else int(remind))
 
 
-def add_event_row(title, day, at, repeat, private, countdown, remind):
+def insert_event(title, day, at, repeat, private, countdown, remind):
     nxt = None if remind is None else logic.first_reminder(day, at, repeat, remind)
     run("INSERT INTO events(owner,title,date,time,repeat,private,countdown,remind,next_remind) VALUES(?,?,?,?,?,?,?,?,?)",
-        g.user["id"], title, day.isoformat(), at, repeat, private, countdown, remind, nxt)
+        g.me, title, day.isoformat(), at, repeat, private, countdown, remind, nxt)
 
 
-@app.get("/calendar")
-def calendar_page():
-    t = logic.today()
-    try:
-        year, month = map(int, request.args.get("month", f"{t.year}-{t.month}").split("-"))
-        first = date(year, month, 1)
-        if not 1900 <= year <= 2200:
-            raise ValueError
-    except ValueError:
-        abort(400, "Bad month.")
-    events = visible_events()
-    days = {}
-    for e in events:
-        occ = logic.next_occurrence(date.fromisoformat(e["date"]), e["repeat"], first)
-        while occ and (occ.year, occ.month) == (year, month):
-            days.setdefault(occ.day, []).append(e)
-            occ = None if e["repeat"] == "none" else logic.next_occurrence(
-                date.fromisoformat(e["date"]), e["repeat"], occ + timedelta(days=1))
-    return render_template("calendar.html", first=first, weeks=calendar.Calendar(6).monthdayscalendar(year, month),
-                           days=days, today=t, events=sorted(events, key=lambda e: (e["done"], e["date"])),
-                           prev=logic.add_months(first, -1), next=logic.add_months(first, 1))
-
-
-@app.post("/events")
+@app.post("/api/events")
 def add_event():
-    add_event_row(*event_values())
-    return back("calendar_page")
+    insert_event(*event_values())
+    return state()
 
 
-@app.post("/events/<int:id>/<action>")
+@app.post("/api/events/<int:id>/<action>")
 def event_action(id, action):
-    e = need("SELECT * FROM events WHERE id=? AND (private=0 OR owner=?)", id, g.user["id"])
+    e = need("SELECT * FROM events WHERE id=? AND (private=0 OR owner=?)", id, g.me)
     if action == "edit":
         title, day, at, repeat, private, countdown, remind = event_values()
-        if e["owner"] != g.user["id"]:
+        if e["owner"] != g.me:
             private = e["private"]  # only the creator can make it private
         nxt = e["next_remind"]
         if (day.isoformat(), at, repeat, remind) != (e["date"], e["time"], e["repeat"], e["remind"]):
@@ -476,50 +511,63 @@ def event_action(id, action):
         run("UPDATE events SET title=?,date=?,time=?,repeat=?,private=?,countdown=?,remind=?,next_remind=? WHERE id=?",
             title, day.isoformat(), at, repeat, private, countdown, remind, nxt, id)
     elif action == "done":
-        run("UPDATE events SET done=1-done WHERE id=?", id)
+        run("UPDATE events SET done=? WHERE id=?", wanted(), id)
     elif action == "delete":
         run("DELETE FROM events WHERE id=?", id)
     else:
         abort(404)
-    return back("calendar_page")
+    return state()
 
 
 # --- games
 
-@app.get("/games")
-def games():
-    cards, rows = game_cards()
-    return render_template("games.html", games=cards, week=weekly(rows))
+def read_result(text):
+    """(game row, score, day) from shared text; game is None if the text isn't recognised."""
+    try:
+        found = logic.parse_result(text, logic.today())
+    except ValueError as e:
+        abort(422, str(e))
+    if not found:
+        return None, None, logic.today()
+    game = next((x for x in query("SELECT * FROM games") if x["name"].lower() == found["game"].lower()), None)
+    return game or abort(422, f"{found['game']} isn't in your games list."), found["score"], found["day"]
 
 
-def save_result(game_id, user_id, score, raw):
-    run("INSERT OR REPLACE INTO results VALUES(?,?,?,?,?)", game_id, user_id, logic.today().isoformat(), score, raw)
+def save_result(game, user_id, score, raw, day):
+    run("INSERT OR REPLACE INTO results VALUES(?,?,?,?,?)", game["id"], user_id, day.isoformat(), score, raw)
+    when = "" if day == logic.today() else f" for {day:%A}"
+    return f"{game['name']}: {logic.fmt_score(game['name'], score)} saved{when}."
 
 
-@app.post("/games")
+@app.post("/api/results")
+def add_result():
+    """Pasted text finds its own game. A typed score, or text we can't read, needs game_id."""
+    text, typed = field("text", False, 4000), number("score", 0, 1e9)
+    game, score, day = read_result(text) if text else (None, None, logic.today())
+    if not game:
+        if not body().get("game_id"):
+            abort(422, "Couldn't tell which game that is. Open its card and type the score.")
+        game = need("SELECT * FROM games WHERE id=?", int(number("game_id", 1, 1e9)))
+    return state(save_result(game, g.me, score if typed is None else typed, text, day))
+
+
+@app.post("/api/games")
 def add_game():
     run("INSERT INTO games(name,url,lower_wins) VALUES(?,?,?)",
-        field("name", limit=40), url_field(required=True), int("lower_wins" in request.form))
-    return back("games")
+        field("name", limit=40), url_field(required=True), flag("lower_wins"))
+    return state()
 
 
-@app.post("/games/<int:id>/<action>")
+@app.post("/api/games/<int:id>/<action>")
 def game_action(id, action):
-    game = need("SELECT * FROM games WHERE id=?", id)
-    if action == "result":
-        raw = field("raw", False, 4000)
-        typed = number("score", 0, 1e9)
-        score = typed if typed is not None else logic.parse_score(game["name"], raw)
-        save_result(id, g.user["id"], score, raw)
-        flash(f"{game['name']}: saved {logic.fmt_score(game['name'], score)}."
-              + ("" if score is not None or not raw else " Couldn't read a score, so type it in if you like."))
-    elif action == "clear":
-        run("DELETE FROM results WHERE game_id=? AND user_id=? AND day=?", id, g.user["id"], logic.today().isoformat())
+    need("SELECT 1 FROM games WHERE id=?", id)
+    if action == "clear":
+        run("DELETE FROM results WHERE game_id=? AND user_id=? AND day=?", id, g.me, logic.today().isoformat())
     elif action == "delete":
         run("DELETE FROM games WHERE id=?", id)
     else:
         abort(404)
-    return back("games")
+    return state()
 
 
 @app.post("/api/share")
@@ -529,111 +577,78 @@ def api_share():
     user = token and one("SELECT * FROM users WHERE token=?", token)
     if not user:
         return jsonify(message="Bad token."), 401
-    body = request.get_json(silent=True)
-    text = body.get("text") if isinstance(body, dict) else request.form.get("text")
+    data = request.get_json(silent=True)
+    text = data.get("text") if isinstance(data, dict) else request.form.get("text")
     if not isinstance(text, str) or not text.strip() or len(text) > 4000:
         return jsonify(message="No text received."), 400
-    games = {r["name"]: r["id"] for r in query("SELECT * FROM games")}
-    name = logic.guess_game(games, text)
-    if not name:
-        return jsonify(message="Couldn't tell which game that is. Paste it on the game's card instead."), 422
-    score = logic.parse_score(name, text)
-    save_result(games[name], user["id"], score, text.strip())
-    return jsonify(message=f"{name}: saved {logic.fmt_score(name, score)}.")
+    try:
+        game, score, day = read_result(text)
+    except HTTPException as e:
+        return jsonify(message=e.description), e.code
+    if not game:
+        return jsonify(message="Couldn't tell which game that is."), 422
+    return jsonify(message=save_result(game, user["id"], score, text.strip(), day))
 
 
 # --- extras
 
-@app.post("/question")
+@app.post("/api/question")
 def answer():
     day = logic.today().isoformat()
     run("DELETE FROM answers WHERE day<?", day)  # no history kept, on purpose
-    existing = query("SELECT * FROM answers WHERE day=?", day)
-    if len(existing) == 2:
+    if len(query("SELECT 1 FROM answers WHERE day=?", day)) == 2:
         abort(400, "Both answers are already in.")
-    run("INSERT OR REPLACE INTO answers VALUES(?,?,?)", day, g.user["id"], field("text", limit=1000))
-    return back("home")
+    run("INSERT OR REPLACE INTO answers VALUES(?,?,?)", day, g.me, field("text", limit=1000))
+    return state()
 
 
-@app.post("/ping")
+@app.post("/api/ping")
 def ping():
     text = field("text")
     if text not in PINGS:
-        abort(400)
-    run("INSERT INTO pings(user_id,text,at) VALUES(?,?,?)", g.user["id"], text, logic.now().isoformat())
+        abort(400, "No such ping.")
     run("DELETE FROM pings WHERE at<?", (logic.now() - timedelta(days=1)).isoformat())
+    run("INSERT INTO pings(user_id,text,at) VALUES(?,?,?)", g.me, text, logic.now().isoformat())
+    g.db.commit()  # don't hold the database while talking to Apple
     if g.partner:
         push.send(g.db, g.partner["id"], g.user["username"], text)
-    flash("Sent.")
-    return back("home")
+    return state("Sent.")
 
 
-@app.get("/house")
-def house():
-    return render_template("house.html", info=query("SELECT * FROM info ORDER BY category, label"))
-
-
-@app.post("/house")
+@app.post("/api/house")
 def add_info():
     run("INSERT INTO info(category,label,value) VALUES(?,?,?)", field("category"), field("label"), field("value"))
-    return back("house")
+    return state()
 
 
-@app.post("/house/<int:id>/<action>")
+@app.post("/api/house/<int:id>/<action>")
 def info_action(id, action):
-    need("SELECT * FROM info WHERE id=?", id)
+    need("SELECT 1 FROM info WHERE id=?", id)
     if action == "edit":
-        run("UPDATE info SET category=?,label=?,value=? WHERE id=?",
-            field("category"), field("label"), field("value"), id)
+        run("UPDATE info SET category=?,label=?,value=? WHERE id=?", field("category"), field("label"), field("value"), id)
     elif action == "delete":
         run("DELETE FROM info WHERE id=?", id)
     else:
         abort(404)
-    return back("house")
+    return state()
 
 
-# --- settings and push
+# --- push
 
-@app.get("/settings")
-def settings():
-    order, hidden = layout()
-    share_url = (os.environ.get("APP_URL") or request.url_root).rstrip("/") + "/api/share"
-    return render_template("settings.html", themes=THEMES, order=order, hidden=hidden, titles=CARDS,
-                           key=push.public_key(), share_url=share_url)
-
-
-@app.post("/settings/theme")
-def set_theme():
-    theme = field("theme")
-    if theme not in THEMES:
-        abort(400)
-    run("UPDATE users SET theme=? WHERE id=?", theme, g.user["id"])
-    return back("settings")
-
-
-@app.post("/settings/token")
-def new_token():
-    run("UPDATE users SET token=? WHERE id=?", secrets.token_urlsafe(24), g.user["id"])
-    flash("New token made. Update your Shortcut.")
-    return back("settings")
-
-
-@app.post("/push/subscribe")
+@app.post("/api/push/subscribe")
 def subscribe():
-    sub = request.get_json(silent=True)
-    endpoint = sub.get("endpoint") if isinstance(sub, dict) else None
+    sub = body()
     # https only: the server will POST to this address
-    if not isinstance(endpoint, str) or not endpoint.startswith("https://") or not isinstance(sub.get("keys"), dict):
-        abort(400)
-    run("INSERT OR REPLACE INTO subs VALUES(?,?,?)", endpoint, g.user["id"], json.dumps(sub))
-    return "", 204
+    if not str(sub.get("endpoint", "")).startswith("https://") or not isinstance(sub.get("keys"), dict):
+        abort(400, "Bad subscription.")
+    run("INSERT OR REPLACE INTO subs VALUES(?,?,?)", sub["endpoint"], g.me, json.dumps(sub))
+    return state("Notifications are on for this device.")
 
 
-@app.post("/push/test")
+@app.post("/api/push/test")
 def push_test():
-    if not one("SELECT 1 FROM subs WHERE user_id=?", g.user["id"]):
-        flash("No device has notifications enabled yet.")
-    else:
-        ok = push.send(g.db, g.user["id"], "Test", "Notifications work.")
-        flash("Test sent." if ok else "Sending failed. Check the server log.")
-    return back("settings")
+    if not one("SELECT 1 FROM subs WHERE user_id=?", g.me):
+        abort(400, "No device has notifications on yet.")
+    if not push.send(g.db, g.me, "Test", "Notifications work."):
+        abort(502, "Sending failed. Check the server log.")
+    return state("Test sent.")

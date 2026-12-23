@@ -1,8 +1,0 @@
-[Unit]
-Description=Back up the dashboard database and keys
-
-[Service]
-Type=oneshot
-User=@USER@
-WorkingDirectory=@DIR@
-ExecStart=@DIR@/.venv/bin/python manage.py backup

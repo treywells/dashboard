@@ -1,0 +1,6 @@
+# Allow-list, so data, keys and anything new stay out of the image unless named here.
+*
+!requirements.txt
+!*.py
+!frontend
+frontend/node_modules
