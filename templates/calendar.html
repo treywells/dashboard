@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% from "_macros.html" import post %}
+{% macro fields(e=none) %}
+  <input name="title" value="{{ e.title if e }}" placeholder="Title" aria-label="Title" required>
+  <label>Date <input type="date" name="date" value="{{ e.date if e }}" required></label>
+  <label>Time (optional) <input type="time" name="time" value="{{ e.time if e }}"></label>
+  <label>Repeats <select name="repeat">{% for r in ['none', 'weekly', 'monthly', 'yearly'] %}<option {{ 'selected' if e and e.repeat == r }}>{{ r }}</option>{% endfor %}</select></label>
+  <label>Reminder <select name="remind"><option value="">No reminder</option>{% for n, label in [(0, 'On the day'), (1, '1 day before'), (3, '3 days before'), (7, '1 week before'), (14, '2 weeks before'), (30, '30 days before')] %}<option value="{{ n }}" {{ 'selected' if e and e.remind == n }}>{{ label }}</option>{% endfor %}</select></label>
+  <label class="check"><input type="checkbox" name="countdown" {{ 'checked' if e and e.countdown }}> Show a countdown</label>
+  <label class="check"><input type="checkbox" name="private" {{ 'checked' if e and e.private }}> Only me</label>
+{% endmacro %}
+{% block body %}
+<div class="row spread">
+  <a href="?month={{ prev.year }}-{{ prev.month }}" aria-label="Previous month">←</a>
+  <h1>{{ first.strftime('%B %Y') }}</h1>
+  <a href="?month={{ next.year }}-{{ next.month }}" aria-label="Next month">→</a>
+</div>
+<div class="card">
+<table class="month">
+  <tr>{% for d in ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] %}<th scope="col">{{ d }}</th>{% endfor %}</tr>
+  {% for week in weeks %}<tr>{% for d in week %}
+    <td class="{{ 'now' if d and first.replace(day=d) == today }}">{% if d %}{{ d }}{% for e in days.get(d, []) %}<div title="{{ e.title }}">{{ e.title }}</div>{% endfor %}{% endif %}</td>
+  {% endfor %}</tr>{% endfor %}
+</table>
+</div>
+<details class="card"><summary>Add an event or reminder</summary>
+  <form method="post" action="/events" class="stack"><input type="hidden" name="csrf" value="{{ csrf }}">{{ fields() }}<button class="primary">Add</button></form>
+</details>
+<ul class="card">
+{% for e in events %}
+  <li class="{{ 'done' if e.done }}">
+    <h3>{{ e.title }}</h3>
+    <div class="muted">{{ e.date }} {{ e.time }}{{ ' · repeats ' + e.repeat if e.repeat != 'none' }}{{ ' · only you' if e.private }}</div>
+    <details><summary>Edit</summary>
+      <form method="post" action="/events/{{ e.id }}/edit" class="stack"><input type="hidden" name="csrf" value="{{ csrf }}">{{ fields(e) }}<button>Save</button></form>
+      <div class="row">{% if e.repeat == 'none' %}{{ post('/events/%d/done' % e.id, 'Not done' if e.done else 'Done', csrf) }}{% endif %}
+      {{ post('/events/%d/delete' % e.id, 'Delete', csrf, confirm='Delete this?') }}</div>
+    </details>
+  </li>
+{% else %}<li class="muted">No entries yet.</li>{% endfor %}
+</ul>
+{% endblock %}

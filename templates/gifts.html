@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% from "_macros.html" import post %}
+{% macro fields(x=none) %}
+  <input name="title" value="{{ x.title if x }}" placeholder="What is it?" aria-label="Title" required>
+  <input name="price" value="{{ x.price if x and x.price is not none }}" inputmode="decimal" placeholder="Price (optional)" aria-label="Price">
+  <input name="url" type="url" value="{{ x.url if x }}" placeholder="Link (optional)" aria-label="Link">
+  <input name="notes" value="{{ x.notes if x }}" placeholder="Notes (optional)" aria-label="Notes">
+{% endmacro %}
+{% macro row(x, own, show_bought, csrf) %}
+  <li class="{{ 'done' if show_bought and x.bought }}">
+    <div class="row spread"><h3>{{ x.title }}</h3>{% if x.price is not none %}<span>${{ '%.2f' % x.price }}</span>{% endif %}</div>
+    {% if x.url.startswith('http') %}<a href="{{ x.url }}" target="_blank" rel="noopener noreferrer">Link</a>{% endif %}
+    {% if x.notes %}<div class="muted">{{ x.notes }}</div>{% endif %}
+    {% if show_bought %}{{ post('/gifts/%d/bought' % x.id, '✓ Bought' if x.bought else 'Mark bought', csrf, pressed=x.bought) }}{% endif %}
+    {% if own %}<details><summary>Edit</summary>
+      <form method="post" action="/gifts/{{ x.id }}/edit" class="stack"><input type="hidden" name="csrf" value="{{ csrf }}">{{ fields(x) }}<button>Save</button></form>
+      {% if x.kind == 'gift' %}<form method="post" action="/gifts/{{ x.id }}/remind" class="stack"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Remind me on <input type="date" name="date" required></label><button>Add private reminder</button></form>{% endif %}
+      {{ post('/gifts/%d/delete' % x.id, 'Delete', csrf, confirm='Delete this?') }}
+    </details>{% endif %}
+  </li>
+{% endmacro %}
+{% macro add(kind, csrf) %}
+  <details><summary>Add</summary><form method="post" action="/gifts" class="stack"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="{{ kind }}">{{ fields() }}<button class="primary">Add</button></form></details>
+{% endmacro %}
+{% block body %}
+<h1>Gifts</h1>
+<section class="card"><h2>🤫 My gift ideas</h2><p class="muted">Only you can see these.</p>
+  <ul>{% for x in gifts %}{{ row(x, true, true, csrf) }}{% endfor %}</ul>{{ add('gift', csrf) }}</section>
+<section class="card"><h2>My wishlist</h2><p class="muted">Your partner sees this. You won't see what they've bought.</p>
+  <ul>{% for x in mine %}{{ row(x, true, false, csrf) }}{% endfor %}</ul>{{ add('wish', csrf) }}</section>
+{% if g.partner %}<section class="card"><h2>{{ g.partner.username }}'s wishlist</h2>
+  <ul>{% for x in theirs %}{{ row(x, false, true, csrf) }}{% else %}<li class="muted">Nothing yet.</li>{% endfor %}</ul></section>{% endif %}
+{% endblock %}

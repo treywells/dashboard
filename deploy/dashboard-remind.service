@@ -1,0 +1,9 @@
+[Unit]
+Description=Send due dashboard reminders
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@DIR@
+EnvironmentFile=/etc/dashboard.env
+ExecStart=@DIR@/.venv/bin/python manage.py remind

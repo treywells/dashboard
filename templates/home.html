@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% from "_macros.html" import post %}
+{% block body %}
+<div class="row spread">
+  <div><h1>Hi {{ g.user.username }}</h1><p class="muted">{{ now.strftime('%A, %B %-d') }}</p></div>
+  <button id="arrange" aria-pressed="false">Arrange</button>
+</div>
+<div class="grid" id="cards">
+{% for id in order %}
+  <section class="card {{ 'off' if id in hidden }}" data-id="{{ id }}">
+    <div class="tools row">
+      <span class="grip" title="Drag to move" aria-hidden="true">⠿</span>
+      <button data-act="up" aria-label="Move {{ titles[id] }} up">↑</button>
+      <button data-act="down" aria-label="Move {{ titles[id] }} down">↓</button>
+      <button data-act="hide">{{ 'Show' if id in hidden else 'Hide' }}</button>
+    </div>
+    <h2>{{ titles[id] }}</h2>
+    {% if id == 'today' %}
+      <ul>{% for e, d in todays %}<li>{{ e.time }} {{ e.title }}</li>{% else %}<li class="muted">Nothing on the calendar.</li>{% endfor %}</ul>
+    {% elif id == 'reminders' %}
+      <ul>{% for e, d in due %}<li class="row spread"><span>{{ e.title }} <span class="muted">{{ d.strftime('%b %-d') }}</span></span>{% if e.repeat == 'none' %}{{ post('/events/%d/done' % e.id, 'Done', csrf) }}{% endif %}</li>{% else %}<li class="muted">All caught up.</li>{% endfor %}</ul>
+    {% elif id == 'games' %}
+      <ul>{% for c in games %}<li class="row spread"><a href="{{ c.game.url }}" target="_blank" rel="noopener">{{ c.game.name }}</a>
+        <span class="muted">{% for uid, name in g.names.items() %}{{ name }}: {{ fmt_score(c.game.name, c.today[uid].score) if uid in c.today else '–' }} {% endfor %}</span></li>{% endfor %}</ul>
+      <p class="muted">This week: {{ week.this }}</p><a href="/games">Add scores</a>
+    {% elif id == 'countdowns' %}
+      <ul>{% for e, n in countdowns %}<li class="row spread"><span>{{ e.title }}</span><span><span class="big">{{ n }}</span> day{{ '' if n == 1 else 's' }}</span></li>{% else %}<li class="muted">Tick “countdown” on a calendar entry.</li>{% endfor %}</ul>
+    {% elif id == 'pings' %}
+      <div class="row">{% for text in quick %}<form method="post" action="/ping"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="text" value="{{ text }}"><button>{{ text }}</button></form>{% endfor %}</div>
+      <ul>{% for p in pings %}<li>{{ g.names[p.user_id] }}: {{ p.text }} <span class="muted">{{ p.at[11:16] }}</span></li>{% endfor %}</ul>
+    {% elif id == 'question' %}
+      <p><strong>{{ q.text }}</strong></p>
+      {% if q.theirs %}<p>You: {{ q.mine }}</p><p>{{ g.partner.username }}: {{ q.theirs }}</p>
+      {% else %}
+        {% if q.waiting %}<p class="muted">{{ g.partner.username }} has answered. Answer to see it.</p>{% elif q.mine %}<p class="muted">Saved. Hidden until you've both answered.</p>{% endif %}
+        <form method="post" action="/question" class="stack"><input type="hidden" name="csrf" value="{{ csrf }}"><textarea name="text" maxlength="1000" aria-label="Your answer" required>{{ q.mine or '' }}</textarea><button class="primary">Save answer</button></form>
+      {% endif %}
+    {% elif id == 'dinner' %}
+      {% if matches %}<p>You both said yes to <strong>{{ matches | join(', ') }}</strong>.</p>{% else %}<p class="muted">No match yet tonight.</p>{% endif %}<a href="/dinner">Vote</a>
+    {% elif id == 'lists' %}
+      <ul>{% for kind, label in LISTS.items() %}<li class="row spread"><a href="/lists/{{ kind }}">{{ label }}</a><span class="badge">{{ counts.get(kind, 0) }}</span></li>{% endfor %}</ul>
+    {% endif %}
+  </section>
+{% endfor %}
+</div>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='vendor/Sortable.min.js') }}"></script>{% endblock %}

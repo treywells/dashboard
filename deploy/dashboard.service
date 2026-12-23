@@ -1,0 +1,13 @@
+[Unit]
+Description=Couples dashboard
+After=network.target
+
+[Service]
+User=@USER@
+WorkingDirectory=@DIR@
+EnvironmentFile=/etc/dashboard.env
+ExecStart=@DIR@/.venv/bin/python manage.py serve
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

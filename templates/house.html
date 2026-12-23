@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% from "_macros.html" import post %}
+{% block body %}
+<h1>House info</h1>
+<p class="muted">Sizes, food orders, the vet's number, filter sizes. Don't store passwords here.</p>
+{% for category, rows in info | groupby('category') %}
+<section class="card"><h2>{{ category }}</h2><ul>
+  {% for r in rows %}<li><strong>{{ r.label }}:</strong> {{ r.value }}
+    <details><summary>Edit</summary>
+      <form method="post" action="/house/{{ r.id }}/edit" class="stack"><input type="hidden" name="csrf" value="{{ csrf }}">
+        <input name="category" value="{{ r.category }}" aria-label="Group" required><input name="label" value="{{ r.label }}" aria-label="Label" required><input name="value" value="{{ r.value }}" aria-label="Value" required><button>Save</button></form>
+      {{ post('/house/%d/delete' % r.id, 'Delete', csrf, confirm='Delete this?') }}
+    </details></li>{% endfor %}
+</ul></section>
+{% endfor %}
+<form method="post" action="/house" class="card stack"><input type="hidden" name="csrf" value="{{ csrf }}">
+  <input name="category" placeholder="Group (e.g. Sizes)" aria-label="Group" required>
+  <input name="label" placeholder="Label (e.g. Shoes)" aria-label="Label" required>
+  <input name="value" placeholder="Value" aria-label="Value" required>
+  <button class="primary">Add</button></form>
+{% endblock %}

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en" data-theme="{{ g.user.theme if g.user else 'rose' }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="csrf" content="{{ csrf }}">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>{% block title %}Us{% endblock %}</title>
+  <link rel="manifest" href="{{ url_for('static', filename='manifest.json') }}">
+  <link rel="apple-touch-icon" href="{{ url_for('static', filename='icon-180.png') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<main>
+  {% for m in get_flashed_messages() %}<p class="flash" role="status">{{ m }}</p>{% endfor %}
+  {% block body %}{% endblock %}
+</main>
+{% if g.user %}
+<nav aria-label="Sections">
+  {% for href, icon, label in [('/', '🏠', 'Home'), ('/lists/date', '📝', 'Lists'), ('/dinner', '🍜', 'Dinner'), ('/calendar', '📅', 'Calendar'), ('/games', '🎮', 'Games'), ('/gifts', '🎁', 'Gifts'), ('/house', '🔑', 'House'), ('/settings', '⚙️', 'Settings')] %}
+  <a href="{{ href }}" {% if request.path == href or (label == 'Lists' and request.path.startswith('/lists')) %}aria-current="page"{% endif %}><span aria-hidden="true">{{ icon }}</span>{{ label }}</a>
+  {% endfor %}
+</nav>
+{% endif %}
+{% block scripts %}{% endblock %}
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

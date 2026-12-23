@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% from "_macros.html" import post %}
+{% block body %}
+<h1>Settings</h1>
+<section class="card"><h2>Theme</h2><div class="row">
+  {% for t in themes %}<form method="post" action="/settings/theme"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="theme" value="{{ t }}"><button aria-pressed="{{ 'true' if g.user.theme == t else 'false' }}">{{ t | title }}</button></form>{% endfor %}
+</div><p class="muted">To move or hide home cards, tap Arrange on the home page.</p></section>
+<section class="card"><h2>Notifications</h2>
+  <p class="row"><button id="enable-push" class="primary" data-key="{{ key }}">Enable notifications</button>{{ post('/push/test', 'Send test', csrf) }}</p>
+  <p id="push-status" role="status" class="muted">On iPhone this works only from the Home Screen app.</p></section>
+<section class="card"><h2>iPhone Shortcut</h2>
+  <p class="muted">Lets you send a game result from the share sheet. Keep the token private.</p>
+  <p>URL: <code>{{ share_url }}</code></p>
+  <details><summary>Show my token</summary><p><code>{{ g.user.token }}</code></p>{{ post('/settings/token', 'Make a new token', csrf, confirm='The old token will stop working.') }}</details></section>
+<section class="card">{{ post('/logout', 'Sign out', csrf) }}</section>
+{% endblock %}

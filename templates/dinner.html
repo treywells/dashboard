@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% from "_macros.html" import post %}
+{% block body %}
+<h1>What's for dinner?</h1>
+<p class="muted">Vote on tonight's options. Their vote shows once you've voted.</p>
+<ul class="card">
+{% for m in meals %}
+  <li>
+    <div class="row spread"><h3>{{ m.item.title }}</h3>{% if m.match %}<span class="badge">Match!</span>{% endif %}</div>
+    <div class="row">
+      {{ post('/dinner/%d/yes' % m.item.id, '👍 Yes', csrf, pressed=m.mine == 1) }}
+      {{ post('/dinner/%d/no' % m.item.id, '👎 No', csrf, pressed=m.mine == 0) }}
+      {% if m.theirs is not none %}<span class="muted">{{ g.partner.username }}: {{ 'yes' if m.theirs else 'no' }}</span>{% endif %}
+      {% if m.item.notes %}{{ post('/dinner/%d/shop' % m.item.id, '🛒 Add ingredients', csrf) }}{% endif %}
+    </div>
+    <details><summary>Edit</summary>
+      <form method="post" action="/items/{{ m.item.id }}/edit" class="stack"><input type="hidden" name="csrf" value="{{ csrf }}">
+        <input name="title" value="{{ m.item.title }}" aria-label="Meal" required><textarea name="notes" aria-label="Ingredients, one per line">{{ m.item.notes }}</textarea><button>Save</button></form>
+      {{ post('/items/%d/delete' % m.item.id, 'Delete', csrf, confirm='Delete this meal?') }}
+    </details>
+  </li>
+{% else %}<li class="muted">Add your go-to meals and takeout spots.</li>{% endfor %}
+</ul>
+<form method="post" action="/items" class="card stack">
+  <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="meal">
+  <input name="title" placeholder="Meal or takeout spot" aria-label="Meal" required>
+  <textarea name="notes" placeholder="Ingredients, one per line (optional)" aria-label="Ingredients"></textarea>
+  <button class="primary">Add</button>
+</form>
+{% endblock %}
