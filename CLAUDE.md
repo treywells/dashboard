@@ -25,7 +25,9 @@ For live UI work, run `serve` plus `npm run dev` in `frontend/` (proxies `/api`)
 
 ## After changes
 
-When a code change is finished and its tests pass, run the `code-reviewer` agent (`.claude/agents/code-reviewer.md`) before reporting it done or committing. Fix the bugs and security problems it confirms, rerun the tests, and tell the user what it found. Skip it for changes to docs only.
+When a code change is finished and its tests pass, run the `deploy-tester` agent (`.claude/agents/deploy-tester.md`). It copies the working tree to a temporary directory on `ssh hpserver`, where it runs the tests and `deploy/test-docker.sh` (hpserver has Docker), then checks that the change deploys. It needs `hpuser` in the `docker` group there; if that's missing, or the server can't be reached, it says so rather than skipping silently, and so should you.
+
+Then run the `code-reviewer` agent (`.claude/agents/code-reviewer.md`) before reporting it done or committing. Fix the bugs and security problems it confirms, rerun the tests and the `deploy-tester` agent, and tell the user what each one found. Skip both agents for changes to docs only.
 
 ## Architecture
 

@@ -533,8 +533,20 @@ def read_result(text):
     return game or abort(422, f"{found['game']} isn't in your games list."), found["score"], found["day"]
 
 
-def save_result(game, user_id, score, raw, day):
-    run("INSERT OR REPLACE INTO results VALUES(?,?,?,?,?)", game["id"], user_id, day.isoformat(), score, raw)
+announced = set()  # so clearing a score and entering it again isn't news twice; a restart forgets it
+
+
+def save_result(game, user, score, raw, day):
+    """Save a score. The first one for today's puzzle also tells the partner, without giving the score away."""
+    key = (game["id"], user["id"], day.isoformat())
+    # the insert decides, so a double tap can't count as first twice
+    first = run("INSERT OR IGNORE INTO results VALUES(?,?,?,?,?)", *key, score, raw).rowcount
+    run("INSERT OR REPLACE INTO results VALUES(?,?,?,?,?)", *key, score, raw)
+    if first and day == logic.today() and key not in announced:
+        announced.add(key)
+        g.db.commit()  # don't hold the database while talking to Apple
+        for partner in query("SELECT id FROM users WHERE id<>?", user["id"]):
+            push.send(g.db, partner["id"], user["username"], f"Finished {game['name']}", "/games")
     when = "" if day == logic.today() else f" for {day:%A}"
     return f"{game['name']}: {logic.fmt_score(game['name'], score)} saved{when}."
 
@@ -548,7 +560,7 @@ def add_result():
         if not body().get("game_id"):
             abort(422, "Couldn't tell which game that is. Open its card and type the score.")
         game = need("SELECT * FROM games WHERE id=?", int(number("game_id", 1, 1e9)))
-    return state(save_result(game, g.me, score if typed is None else typed, text, day))
+    return state(save_result(game, g.user, score if typed is None else typed, text, day))
 
 
 @app.post("/api/games")
@@ -587,7 +599,7 @@ def api_share():
         return jsonify(message=e.description), e.code
     if not game:
         return jsonify(message="Couldn't tell which game that is."), 422
-    return jsonify(message=save_result(game, user["id"], score, text.strip(), day))
+    return jsonify(message=save_result(game, user, score, text.strip(), day))
 
 
 # --- extras

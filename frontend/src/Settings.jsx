@@ -13,7 +13,13 @@ export default function Settings() {
       if (!("PushManager" in window)) throw new Error("Not available here. On iPhone, open the app from the Home Screen.");
       if ((await Notification.requestPermission()) !== "granted") throw new Error("Notifications weren't allowed.");
       const reg = await navigator.serviceWorker.ready;
-      const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: bytes(state.push.key) });
+      const options = { userVisibleOnly: true, applicationServerKey: bytes(state.push.key) };
+      const sub = await reg.pushManager.subscribe(options).catch(async (e) => {
+        if (e.name !== "InvalidStateError") throw e;
+        // this device is still subscribed with an older server key (new data folder or volume): replace it
+        await (await reg.pushManager.getSubscription())?.unsubscribe();
+        return reg.pushManager.subscribe(options);
+      });
       await act("/push/subscribe", sub.toJSON());
     } catch (e) {
       say(e.message, true);
@@ -25,7 +31,7 @@ export default function Settings() {
       <h1>Settings</h1>
       <div className="grid">
         <Card title="Notifications" icon={Bell}>
-          <p className="muted">{state.push.devices ? `On for ${state.push.devices} of your devices.` : "Off."} On iPhone this works only from the Home Screen app.</p>
+          <p className="muted">{state.push.devices ? `On for ${state.push.devices} of your devices.` : "Off."} Reminders, pings, and when your partner finishes a game. On iPhone this works only from the Home Screen app.</p>
           <div className="wrap"><Button kind="primary" onClick={enable}>Enable on this device</Button><Button onClick={() => act("/push/test")}>Send test</Button></div>
         </Card>
         <Card title="iPhone Shortcut" icon={Smartphone}>

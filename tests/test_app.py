@@ -1,4 +1,5 @@
 import json
+from datetime import timedelta
 
 import app as web
 import db
@@ -131,6 +132,26 @@ def test_games_and_share_api(clients):
     assert bo.post("/api/share", json={"text": text}).status_code == 401
     assert bo.post("/api/share", json={"text": "hello"}, headers=auth).status_code == 422
     assert bo.post("/api/share", json=[1], headers=auth).status_code == 400
+
+
+def test_partner_hears_once_when_a_game_is_finished(clients, monkeypatch):
+    ann, bo = clients
+    sent = []
+    monkeypatch.setattr(web.push, "send", lambda con, *args: sent.append(args))
+    monkeypatch.setattr(web, "announced", set())
+    ann.send("/results", game_id=1, score=850)
+    ann.send("/results", game_id=1, score=860)  # a correction isn't news
+    assert ann.send("/games/1/clear").status_code == 200
+    ann.send("/results", game_id=1, score=870)  # nor is clearing it first
+    name = ann.state()["games"][0]["name"]
+    assert sent == [(2, "ann", f"Finished {name}", "/games")]  # and no score: it would spoil theirs
+    day = logic.today() - timedelta(days=1)
+    bo.send("/results", text=f"www.maptap.gg {day:%B} {day.day}\n99🎯 95🏅 100🎯 95🏅 90👑\nFinal score: 949")
+    assert len(sent) == 1  # yesterday's puzzle
+    auth = {"Authorization": f"Bearer {row('SELECT token FROM users WHERE id=2')[0]}"}
+    text = f"www.maptap.gg {logic.today():%B} {logic.today().day}\n99🎯 95🏅 100🎯 95🏅 90👑\nFinal score: 949"
+    assert web.app.test_client().post("/api/share", json={"text": text}, headers=auth).status_code == 200
+    assert sent[1:] == [(1, "bo", "Finished MapTap", "/games")]
 
 
 def test_bad_input_and_csrf(clients):
