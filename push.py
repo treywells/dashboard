@@ -4,6 +4,7 @@ import json
 import logging
 import os
 from datetime import date
+from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives import serialization
 from py_vapid import Vapid01
@@ -12,8 +13,10 @@ from pywebpush import WebPushException, webpush
 import db
 import logic
 
-# Apple wants a real https: or mailto: contact; set APP_URL to the tailnet address.
-CONTACT = os.environ.get("APP_URL") or "https://example.com"
+
+def contact():
+    """Apple wants a real https: contact; set APP_URL to the tailnet address. py_vapid refuses a port or a path."""
+    return f"https://{urlsplit(os.environ.get('APP_URL', '')).hostname or 'example.com'}"
 
 
 def key_path():
@@ -39,7 +42,7 @@ def send(con, user_id, title, body, url="/"):
     for sub in con.execute("SELECT * FROM subs WHERE user_id=?", (user_id,)).fetchall():
         try:
             webpush(json.loads(sub["json"]), json.dumps({"title": title, "body": body, "url": url}),
-                    vapid_private_key=key_path(), vapid_claims={"sub": CONTACT}, ttl=86400, timeout=10)
+                    vapid_private_key=key_path(), vapid_claims={"sub": contact()}, ttl=86400, timeout=10)
             ok += 1
         except Exception as e:  # network errors are not WebPushException
             if isinstance(e, WebPushException) and e.response is not None and e.response.status_code in (404, 410):
@@ -68,3 +71,26 @@ def send_due(con, now=None):
         with con:
             # the match on next_remind keeps an edit made while sending
             con.execute("UPDATE events SET next_remind=? WHERE id=? AND next_remind=?", (nxt, e["id"], e["next_remind"]))
+
+
+def send_games(con, now=None):
+    """Each person's daily "you haven't played" reminder. Games due at the same time share one message."""
+    now = (now or logic.now()).isoformat()
+    day = now[:10]
+    for u in con.execute("SELECT id, reminded FROM users").fetchall():
+        reached = [r for r in con.execute("""
+            SELECT g.id, g.name, ?1 || 'T' || COALESCE(p.remind_at, me.remind_at) at FROM games g JOIN users me ON me.id=?2
+            LEFT JOIN game_prefs p ON p.game_id=g.id AND p.user_id=me.id
+            WHERE COALESCE(p.remind_at, me.remind_at, '')<>'' ORDER BY g.id""", (day, u["id"]))
+            if u["reminded"] < r["at"] <= now]
+        if not reached:
+            continue
+        played = {(r["game_id"], r["user_id"] == u["id"]): r["name"] for r in con.execute(
+            "SELECT game_id, user_id, username name FROM results JOIN users ON users.id=user_id WHERE day=?", (day,))}
+        left = [r["name"] + (f" ({played[r['id'], False]} played)" if (r["id"], False) in played else "")
+                for r in reached if (r["id"], True) not in played]
+        if left and not send(con, u["id"], "Games left today", ", ".join(left)[:300], "/games"):
+            continue  # try again next run
+        with con:
+            # the match on reminded keeps a time picked while sending
+            con.execute("UPDATE users SET reminded=? WHERE id=? AND reminded=?", (now, u["id"], u["reminded"]))

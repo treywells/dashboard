@@ -55,7 +55,7 @@ React app in `frontend/`, Flask JSON API in `app.py`, SQLite. waitress serves bo
 - Schema changes: append to `db.MIGRATIONS`, never edit an old entry. SQLite here is 3.31 (no `STRICT`, `RETURNING`, `DROP COLUMN`).
 - A request commits only if it succeeds. Commit before slow network calls.
 - POSTs need the `X-CSRF` header, except `/api/share` (bearer token, for the iPhone Shortcut).
-- All times are naive Central (`logic.now()`); never use `date.today()`. `events.next_remind` is the send queue.
+- All times are naive Central (`logic.now()`); never use `date.today()`. `events.next_remind` is the send queue for events; `users.reminded` is how far a person's daily game reminders have been handled.
 - Games: sites block embedding and offer no way to fetch results, so scores come from share text via `logic.parse_result`. Formats were read from each game's page code in December 2026.
 - New page: add to `PAGES` in `main.jsx`. New home card: add to `CARDS` in `Home.jsx`.
 - Two themes only, as CSS variables at the top of `style.css`. dnd-kit and motion both set `transform`, so keep them on separate elements.
