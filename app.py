@@ -127,6 +127,15 @@ def date_value(name):
     return d
 
 
+def time_value(name):
+    """'HH:MM', or '' if left empty."""
+    at = field(name, False)
+    try:
+        return time.fromisoformat(at).strftime("%H:%M") if at else ""
+    except ValueError:
+        abort(400, "Pick a valid time.")
+
+
 def rows(found):
     return [dict(r) for r in found]
 
@@ -251,6 +260,7 @@ def games_state():
     t = logic.today()
     people = [g.me] + ([g.partner["id"]] if g.partner else [])
     results, games = query("SELECT * FROM results"), query("SELECT * FROM games ORDER BY id")
+    prefs = {p["game_id"]: p for p in query("SELECT * FROM game_prefs WHERE user_id=?", g.me)}
     out = []
     for game in games:
         by_day = {}
@@ -260,9 +270,11 @@ def games_state():
         wins = {d: logic.winner({u: r["score"] for u, r in day.items()}, game["lower_wins"]) for d, day in by_day.items()}
         recent = [(t - timedelta(days=n)).isoformat() for n in range(13, -1, -1)]
         label = lambda r: logic.fmt_score(game["name"], r["score"])
+        pref = prefs.get(game["id"])
         out.append({
             **dict(game), "today": {u: {"label": label(r), "tiles": logic.tiles(game["name"], r["raw"])}
                                     for u, r in by_day.get(t.isoformat(), {}).items()},
+            "notify": {"at": pref and pref["remind_at"], "partner": not pref or bool(pref["partner"])},
             "record": {u: sum(w == u for w in wins.values()) for u in people},
             "streak": {u: logic.streak({d for d, day in by_day.items() if u in day}, t) for u in people},
             "recent": [{"day": d, "winner": wins.get(d), "scores": {u: label(r) for u, r in by_day.get(d, {}).items()}}
@@ -292,7 +304,7 @@ def state(message=None):
     out = {
         "csrf": session["csrf"], "today": logic.today().isoformat(), "me": {"id": g.me, "name": g.user["username"]},
         "partner": g.partner and {"id": g.partner["id"], "name": g.partner["username"]},
-        "theme": g.user["theme"], "layout": {"order": layout.get("order", []), "hidden": layout.get("hidden", [])},
+        "theme": g.user["theme"], "remindAt": g.user["remind_at"], "layout": {"order": layout.get("order", []), "hidden": layout.get("hidden", [])},
         "items": items_state(), "meals": meals_state(), "events": events_state(), "games": games, "week": week,
         "gifts": rows(query("SELECT * FROM gifts WHERE kind='gift' AND owner=? ORDER BY bought, id DESC", g.me)),
         # no 'bought' on your own wishes: seeing it would spoil the surprise
@@ -474,11 +486,7 @@ def gift_action(id, action):
 # --- calendar
 
 def event_values():
-    at = field("time", False)
-    try:
-        at = time.fromisoformat(at).strftime("%H:%M") if at else ""
-    except ValueError:
-        abort(400, "Pick a valid time.")
+    at = time_value("time")
     if field("repeat") not in logic.REPEATS:
         abort(400, "Bad repeat.")
     remind = number("remind", 0, 365)
@@ -545,7 +553,9 @@ def save_result(game, user, score, raw, day):
     if first and day == logic.today() and key not in announced:
         announced.add(key)
         g.db.commit()  # don't hold the database while talking to Apple
-        for partner in query("SELECT id FROM users WHERE id<>?", user["id"]):
+        for partner in query("""SELECT id FROM users WHERE id<>? AND NOT EXISTS
+                                (SELECT 1 FROM game_prefs WHERE user_id=users.id AND game_id=? AND partner=0)""",
+                             user["id"], game["id"]):
             push.send(g.db, partner["id"], user["username"], f"Finished {game['name']}", "/games")
     when = "" if day == logic.today() else f" for {day:%A}"
     return f"{game['name']}: {logic.fmt_score(game['name'], score)} saved{when}."
@@ -572,14 +582,54 @@ def add_game():
 
 @app.post("/api/games/<int:id>/<action>")
 def game_action(id, action):
-    need("SELECT 1 FROM games WHERE id=?", id)
+    game = need("SELECT * FROM games WHERE id=?", id)
     if action == "clear":
         run("DELETE FROM results WHERE game_id=? AND user_id=? AND day=?", id, g.me, logic.today().isoformat())
     elif action == "delete":
         run("DELETE FROM games WHERE id=?", id)
+    elif action == "notify":
+        at = None if body().get("at") is None else time_value("at")
+        old = one("SELECT remind_at FROM game_prefs WHERE user_id=? AND game_id=?", g.me, id)
+        run("INSERT OR REPLACE INTO game_prefs VALUES(?,?,?,?)", g.me, id, at, flag("partner"))
+        if at != (old and old["remind_at"]):
+            skip_if_passed(g.user["remind_at"] if at is None else at)
+    elif action == "nudge":
+        return nudge(game)
     else:
         abort(404)
     return state()
+
+
+def nudge(game):
+    if not g.partner:
+        abort(400, "Your partner has no account yet.")
+    name = g.partner["username"]
+    if one("SELECT 1 FROM results WHERE game_id=? AND user_id=? AND day=?", game["id"], g.partner["id"], logic.today().isoformat()):
+        abort(400, f"{name} has already played {game['name']}.")
+    if not push.send(g.db, g.partner["id"], g.user["username"], f"Wants you to play {game['name']}", "/games"):
+        abort(502, "Sending failed. Try again in a moment.")
+    if not one("SELECT 1 FROM subs WHERE user_id=?", g.partner["id"]):  # after sending, which drops expired devices
+        abort(400, f"{name} has no device with notifications on.")
+    return state(f"Nudged {name}.")
+
+
+def skip_if_passed(at):
+    """A time picked after it has passed starts tomorrow, not in the next 30 seconds."""
+    # shortcut: this also drops another reminder still waiting to be sent, mark each game if that ever matters
+    now = logic.now()
+    if at and at <= f"{now:%H:%M}":
+        run("UPDATE users SET reminded=? WHERE id=?", now.isoformat(), g.me)
+
+
+@app.post("/api/reminder")
+def main_reminder():
+    """The usual time for "games you haven't played". Empty turns it off."""
+    at = time_value("at")
+    run("UPDATE users SET remind_at=? WHERE id=?", at or None, g.me)
+    if at != g.user["remind_at"]:
+        skip_if_passed(at)
+    g.user = one("SELECT * FROM users WHERE id=?", g.me)
+    return state("Reminder saved." if g.user["remind_at"] else "Reminder turned off.")
 
 
 @app.post("/api/share")
@@ -659,8 +709,8 @@ def subscribe():
 
 @app.post("/api/push/test")
 def push_test():
-    if not one("SELECT 1 FROM subs WHERE user_id=?", g.me):
-        abort(400, "No device has notifications on yet.")
     if not push.send(g.db, g.me, "Test", "Notifications work."):
         abort(502, "Sending failed. Check the server log.")
+    if not one("SELECT 1 FROM subs WHERE user_id=?", g.me):  # after sending, which drops expired devices
+        abort(400, "No device has notifications on yet.")
     return state("Test sent.")

@@ -1,6 +1,7 @@
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 import pytest
+from py_vapid import Vapid01
 from pywebpush import WebPushException
 
 import db
@@ -66,6 +67,58 @@ def test_old_and_practice_results_refused(text):
 
 def test_new_year_results():
     assert logic.parse_result("maptap.gg December 31\nFinal score: 5", date(2027, 1, 1))["day"] == date(2026, 12, 31)
+
+
+@pytest.mark.parametrize("url", ["https://x.ts.net", "https://x.ts.net:8443", "https://x.ts.net/", ""])
+def test_push_contact_is_accepted(monkeypatch, url):
+    monkeypatch.setenv("APP_URL", url)
+    assert Vapid01.from_file(push.key_path()).sign({"sub": push.contact(), "aud": "https://push.example"})
+
+
+def test_unplayed_games_reminder(clients, monkeypatch):
+    ann, _ = clients
+    sent, works = [], [True]
+    monkeypatch.setattr(push, "send", lambda con, *args: sent.append(args) or works[0])
+    ann.send("/reminder", at="00:00")
+    con = db.connect()
+    push.send_games(con)
+    assert sent == []  # already past when it was picked: starts tomorrow
+    ann.send("/reminder", at="19:00")
+    ann.send("/games/1/notify", at="12:00", partner=True)
+    ann.send("/games/2/notify", at="", partner=True)
+    day = logic.today() + timedelta(days=1)
+    con.execute("INSERT INTO results VALUES(3,1,?,4,'')", (day.isoformat(),))
+    con.execute("INSERT INTO results VALUES(4,2,?,7,'')", (day.isoformat(),))
+    con.commit()
+
+    def check(hour, minute=0, on=day):
+        sent.clear()
+        push.send_games(con, datetime.combine(on, time(hour, minute)))
+        return list(sent)
+
+    assert check(11, 59) == []
+    assert check(12) == [(1, "Games left today", "Krillion", "/games")]  # its own time
+    assert check(12, 1) == []
+    works[0] = False
+    evening = [(1, "Games left today", "Daily Tens (bo played)", "/games")]  # not MapTap (never) or Wordle (played)
+    assert check(19) == evening
+    with monkeypatch.context() as m:
+        m.setattr(logic, "now", lambda: datetime.combine(day, time(19, 0, 30)))
+        ann.send("/games/3/notify", at=None, partner=False)  # no time changed: still tried again
+    works[0] = True
+    assert check(19, 1) == evening  # tried again
+    assert check(19, 2) == []
+    day += timedelta(days=1)
+    assert check(23, on=day) == [(1, "Games left today", "Krillion, Wordle, Daily Tens", "/games")]
+
+    day += timedelta(days=1)
+    with monkeypatch.context() as m:
+        m.setattr(logic, "now", lambda: datetime.combine(day, time(19, 1, 5)))
+        # a passed time picked while the evening message is on its way
+        m.setattr(push, "send", lambda con, *args: ann.send("/games/2/notify", at="19:01", partner=True))
+        check(19, on=day)
+    assert check(19, 2, on=day) == []
+    con.close()
 
 
 def test_reminders_once_catch_up_retry_and_prune(clients, monkeypatch):

@@ -1,7 +1,7 @@
 import { AnimatePresence, motion } from "motion/react";
-import { ClipboardPaste, ExternalLink, Flame, Keyboard, Layers, MoreHorizontal, Plus, Trophy } from "lucide-react";
+import { BellRing, ClipboardPaste, ExternalLink, Flame, Keyboard, Layers, MoreHorizontal, Plus, Trophy } from "lucide-react";
 import { useEffect, useState } from "react";
-import { niceDate, people, useStore } from "./store.jsx";
+import { niceDate, niceTime, people, useStore } from "./store.jsx";
 import { Button, Card, Count, Danger, Form, Sheet, spring } from "./ui.jsx";
 
 // Remembers the game you left to play, even if iOS closes the app meanwhile.
@@ -118,10 +118,27 @@ function lastWeek(state) {
   return `${a > b ? state.me.name : state.partner.name} won last week, ${Math.max(a, b)} to ${Math.min(a, b)}.`;
 }
 
+/** This game's own choices. The usual reminder time is in Settings. */
+function Notify({ game, onDone }) {
+  const { state, act } = useStore();
+  const { at, partner } = game.notify;
+  const [mode, setMode] = useState(at === null ? "main" : at ? "own" : "off");
+  const save = async (v) => (await act(`/games/${game.id}/notify`, { at: { main: null, own: v.at, off: "" }[mode], partner: !!v.partner })) && (onDone(), true);
+  return (
+    <Form onSubmit={save} values={{ mode, at: at || state.remindAt || "19:00", partner }} fields={[
+      { name: "mode", label: "Remind me if I haven't played", type: "select", onChange: (e) => setMode(e.target.value), options: [
+        ["main", `At my usual time (${state.remindAt ? niceTime(state.remindAt) : "off, set it in Settings"})`], ["own", "At its own time"], ["off", "Never"]] },
+      ...(mode === "own" ? [{ name: "at", label: "Time", type: "time", required: true }] : []),
+      { name: "partner", label: `Tell me when ${state.partner?.name ?? "my partner"} finishes`, type: "checkbox" },
+    ]} />
+  );
+}
+
 function GameCard({ game, index, onManual, paste }) {
   const { state, act } = useStore();
   const [more, setMore] = useState(false);
   const mine = game.today[state.me.id];
+  const canNudge = state.partner && !game.today[state.partner.id];
   return (
     <motion.div layout initial={{ opacity: 0, y: 26 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, scale: 0.9 }} transition={{ ...spring, delay: index * 0.05 }}>
       <Card title={game.name} className={mine ? "played" : ""} side={
@@ -150,7 +167,12 @@ function GameCard({ game, index, onManual, paste }) {
             return <li key={d.day} className={who} title={text}><span className="sr">{text}</span></li>;
           })}
         </ol>
-        {!mine && <div className="wrap"><Button icon={ClipboardPaste} onClick={() => paste(game)}>Paste result</Button><Button icon={Keyboard} kind="ghost" onClick={() => onManual(game)}>Type it</Button></div>}
+        {(!mine || canNudge) && (
+          <div className="wrap">
+            {!mine && <><Button icon={ClipboardPaste} onClick={() => paste(game)}>Paste result</Button><Button icon={Keyboard} kind="ghost" onClick={() => onManual(game)}>Type it</Button></>}
+            {canNudge && <Button icon={BellRing} kind="ghost" onClick={() => act(`/games/${game.id}/nudge`)}>Nudge {state.partner.name}</Button>}
+          </div>
+        )}
       </Card>
       {more && (
         <Sheet title={game.name} onClose={() => setMore(false)}>
@@ -159,6 +181,8 @@ function GameCard({ game, index, onManual, paste }) {
             {mine && <Button onClick={async () => (await act(`/games/${game.id}/clear`)) && setMore(false)}>Clear today</Button>}
             <Danger onConfirm={() => act(`/games/${game.id}/delete`)}>Remove game and its scores</Danger>
           </div>
+          <hr />
+          <Notify game={game} onDone={() => setMore(false)} />
         </Sheet>
       )}
     </motion.div>

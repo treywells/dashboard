@@ -1,7 +1,7 @@
-import { Bell, LogOut, Smartphone } from "lucide-react";
+import { Bell, Gamepad2, LogOut, Smartphone } from "lucide-react";
 import { useState } from "react";
-import { useStore } from "./store.jsx";
-import { Button, Card, Danger } from "./ui.jsx";
+import { niceTime, useStore } from "./store.jsx";
+import { Button, Card, Danger, Form } from "./ui.jsx";
 
 const bytes = (b64) => Uint8Array.from(atob(b64.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
 
@@ -31,8 +31,16 @@ export default function Settings() {
       <h1>Settings</h1>
       <div className="grid">
         <Card title="Notifications" icon={Bell}>
-          <p className="muted">{state.push.devices ? `On for ${state.push.devices} of your devices.` : "Off."} Reminders, pings, and when your partner finishes a game. On iPhone this works only from the Home Screen app.</p>
+          <p className="muted">{state.push.devices ? `On for ${state.push.devices} of your devices.` : "Off."} Reminders, pings, nudges, and when your partner finishes a game. On iPhone this works only from the Home Screen app.</p>
           <div className="wrap"><Button kind="primary" onClick={enable}>Enable on this device</Button><Button onClick={() => act("/push/test")}>Send test</Button></div>
+        </Card>
+        <Card title="Game reminder" icon={Gamepad2}>
+          <p className="muted">{state.remindAt ? `Every day at ${niceTime(state.remindAt)}, if there are games you haven't played.` : "Off."} A game can have its own time, or none: open its ••• menu on the Games page.</p>
+          {/* key: start again from the saved time */}
+          <Form key={state.remindAt} submit={state.remindAt ? "Change time" : "Turn on"} values={{ at: state.remindAt ?? "19:00" }} onSubmit={(v) => act("/reminder", v)}
+            fields={[{ name: "at", label: "Usual time", type: "time", required: true }]}>
+            {state.remindAt && <Button onClick={() => act("/reminder", { at: "" })}>Turn off</Button>}
+          </Form>
         </Card>
         <Card title="iPhone Shortcut" icon={Smartphone}>
           <p className="muted">Sends a game result straight from the share sheet. Set-up steps are in the README. Keep the token private.</p>

@@ -154,6 +154,50 @@ def test_partner_hears_once_when_a_game_is_finished(clients, monkeypatch):
     assert sent[1:] == [(1, "bo", "Finished MapTap", "/games")]
 
 
+def test_game_notification_choices_and_nudge(clients, monkeypatch):
+    ann, bo = clients
+    sent = []
+    monkeypatch.setattr(web.push, "send", lambda con, *args: sent.append(args) or True)
+    monkeypatch.setattr(web, "announced", set())
+    assert ann.state()["games"][0]["notify"] == {"at": None, "partner": True} and ann.state()["remindAt"] is None
+    assert ann.send("/reminder", at="19:30").json["remindAt"] == "19:30"
+    assert ann.send("/games/1/notify", at="08:15", partner=False).json["games"][0]["notify"] == {"at": "08:15", "partner": False}
+    assert bo.state()["games"][0]["notify"] == {"at": None, "partner": True} and bo.state()["remindAt"] is None
+    assert "19:30" not in everything(bo) and "08:15" not in everything(bo)
+    assert ann.send("/reminder", at="late").status_code == 400 and ann.state()["remindAt"] == "19:30"
+    assert ann.send("/reminder", at="").json["remindAt"] is None
+
+    assert "no device" in ann.send("/games/1/nudge").json["error"]
+    bo.send("/push/subscribe", endpoint="https://x/2", keys={})
+    assert ann.send("/games/1/nudge").json["message"] == "Nudged bo."
+    assert sent.pop() == (2, "ann", "Wants you to play Krillion", "/games")
+    sent.clear()
+    bo.send("/results", game_id=1, score=5)
+    assert sent == []  # ann turned this game off
+    bo.send("/results", game_id=2, score=5)
+    assert sent == [(1, "bo", "Finished MapTap", "/games")]
+    assert "already played" in ann.send("/games/1/nudge").json["error"] and len(sent) == 1
+    assert ann.send("/games/1/delete").status_code == 200
+    assert row("SELECT count(*) FROM game_prefs")[0] == 0
+
+
+def test_expired_device_is_not_a_success(clients, monkeypatch):
+    ann, bo = clients
+
+    class Gone:
+        status_code = 410
+
+    def gone(*args, **kw):
+        raise web.push.WebPushException("gone", response=Gone())
+
+    monkeypatch.setattr(web.push, "webpush", gone)
+    for c in clients:
+        c.send("/push/subscribe", endpoint=f"https://x/{c is bo}", keys={})
+    assert "no device" in ann.send("/games/1/nudge").json["error"]
+    assert "No device" in ann.send("/push/test").json["error"]
+    assert row("SELECT count(*) FROM subs")[0] == 0
+
+
 def test_bad_input_and_csrf(clients):
     ann, _ = clients
     assert ann.post("/api/items", json={"kind": "todo", "title": "x"}).status_code == 400

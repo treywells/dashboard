@@ -115,5 +115,6 @@ export function showTheme(theme) {
 
 export const nameOf = (state, id) => (String(id) === String(state.me.id) ? state.me.name : state.partner?.name);
 export const people = (state) => [state.me, state.partner].filter(Boolean);
+export const niceTime = (at) => new Date(`2026-01-01T${at}`).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
 export const niceDate = (iso, opts = { month: "short", day: "numeric" }) =>
   new Date(iso + "T12:00:00").toLocaleDateString("en-US", opts);

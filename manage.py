@@ -33,10 +33,11 @@ def add_user(con, name, password_hash):
 
 
 def chores():
-    """One round of background work: due reminders, then today's backup if there isn't one."""
+    """One round of background work: due reminders, unplayed games, then today's backup if there isn't one."""
     con = db.connect()
     try:
         push.send_due(con)
+        push.send_games(con)
         today = logic.today().isoformat()
         if not (db.DATA / "backups" / today / "dashboard.db").exists():
             db.backup(con, today)

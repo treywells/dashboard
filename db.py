@@ -40,6 +40,13 @@ CREATE TABLE IF NOT EXISTS info(id INTEGER PRIMARY KEY, category TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS subs(endpoint TEXT PRIMARY KEY, user_id INTEGER NOT NULL, json TEXT NOT NULL);
 """, """
 UPDATE users SET theme = CASE theme WHEN 'night' THEN 'dark' ELSE 'light' END
+""", """
+-- main daily time for "games you haven't played" (NULL = off), and how far those reminders have been handled
+ALTER TABLE users ADD COLUMN remind_at TEXT;
+ALTER TABLE users ADD COLUMN reminded TEXT NOT NULL DEFAULT '';
+-- one person's choices for one game: remind_at NULL = main time, '' = never. No row = the defaults.
+CREATE TABLE game_prefs(user_id INTEGER, game_id INTEGER REFERENCES games ON DELETE CASCADE, remind_at TEXT,
+  partner INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(user_id, game_id))
 """]
 
 GAMES = [("Krillion", "https://krillion.io", 0), ("MapTap", "https://maptap.gg", 0),
