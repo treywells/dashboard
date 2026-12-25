@@ -23,11 +23,27 @@ For live UI work, run `serve` plus `npm run dev` in `frontend/` (proxies `/api`)
 
 `Dockerfile` and `.github/workflows/docker.yml` test and publish the image to ghcr.io. `.dockerignore` is an allow-list: a new top-level file the app needs must be added there and in the `Dockerfile`.
 
+## Branches
+
+Never work on `main`. Start each new thing on its own branch from an up-to-date `main`, named `type/short-description`:
+
+- `feature/`: something new
+- `bug/`: a fix
+- `hotfix/`: an urgent fix to the live app
+- `chore/`: tooling, dependencies, project instructions
+- `docs/`: documentation only
+
+Branch names, commit messages, and pull request titles and descriptions say what changed and why, and nothing else: no co-author or "generated with" lines, and no mention of the assistants or tools that wrote it.
+
 ## After changes
 
-When a code change is finished and its tests pass, run the `deploy-tester` agent (`.claude/agents/deploy-tester.md`). It copies the working tree to a temporary directory on `ssh hpserver`, where it runs the tests and `deploy/test-docker.sh` (hpserver has Docker), then checks that the change deploys. It needs `hpuser` in the `docker` group there; if that's missing, or the server can't be reached, it says so rather than skipping silently, and so should you.
+1. When a code change is finished and its tests pass, run the `deploy-tester` agent (`.claude/agents/deploy-tester.md`). It tests the working tree on `ssh hpserver` with Docker and checks that the change deploys. Tell it whether the user asked for a testing environment. If something is missing on the server or it can't be reached, it says so rather than skipping silently, and so should you.
+2. Run the `code-reviewer` agent (`.claude/agents/code-reviewer.md`). Fix the bugs and security problems it confirms, rerun the tests and the `deploy-tester` agent, and tell the user what each one found.
+3. If the user hasn't said whether they want a testing environment, ask. If they do, have `deploy-tester` start it from the final code. Give the user its address, the test users, what to try, and the commit message you'll use.
+4. Wait. Commit and push nothing until the user approves the change after trying it. That approval covers the rest, so don't ask again at each step: commit, push the branch, open a pull request to `main`, merge it when its checks pass, delete the branch, and remove the testing environment. If they want something changed instead, change it, repeat from step 1, and wait for approval again.
+5. If they don't want a testing environment, show the commit message and ask before you commit, push and merge.
 
-Then run the `code-reviewer` agent (`.claude/agents/code-reviewer.md`) before reporting it done or committing. Fix the bugs and security problems it confirms, rerun the tests and the `deploy-tester` agent, and tell the user what each one found. Skip both agents for changes to docs only.
+Pull requests need `gh`, signed in. If it isn't, say so and don't merge by pushing to `main`. For changes to docs only, skip the agents and the testing environment and go to step 5.
 
 ## Architecture
 
